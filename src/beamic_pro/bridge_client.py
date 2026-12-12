@@ -34,6 +34,10 @@ class BridgeClient:
         self.receive_count = 0
         self.copy_times_ms = []
         self.closed = False
+        self.format_restore_report = None
+        self.settings_restore_report = None
+        self.clock_offset_ns = None
+        self.clock_uncertainty_ms = None
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
         self._stderr = threading.Thread(target=self._read_errors, daemon=True)
@@ -53,11 +57,17 @@ class BridgeClient:
                     if message.get("type") == "frame":
                         self.receive_count += 1
                         message["descriptor"]["_host_received_ns"] = time.monotonic_ns()
+                        message["descriptor"]["_host_received_perf_ns"] = time.perf_counter_ns()
+                        message["descriptor"]["_host_received_unix_ms"] = time.time_ns() / 1e6
                     if message.get("type") == "reply":
                         result = self.pending.get(message["id"])
                         if result:
                             result.put(message)
                     else:
+                        if message.get("type") == "format_restore":
+                            self.format_restore_report = message["report"]
+                        if message.get("type") == "settings_restore":
+                            self.settings_restore_report = message["report"]
                         if message.get("type") == "capabilities":
                             self.capabilities = message["report"]
                         self.event_callback(message)
@@ -95,11 +105,26 @@ class BridgeClient:
         with self.map_lock:
             return self._read_frame(descriptor)
 
+    def synchronize_clock(self):
+        """Bound clock-offset error by half the best startup round-trip time."""
+        samples = []
+        for _ in range(5):
+            began = time.perf_counter_ns()
+            reply = self.command("clock")
+            ended = time.perf_counter_ns()
+            if not reply.get("high_resolution") or int(reply.get("frequency", 0)) <= 0:
+                return
+            remote_ns = int(reply["ticks"]) * 1_000_000_000 // int(reply["frequency"])
+            samples.append((ended - began, (began + ended) // 2 - remote_ns))
+        roundtrip, offset = min(samples)
+        self.clock_offset_ns = offset
+        self.clock_uncertainty_ms = roundtrip / 2e6
+
     def _read_frame(self, descriptor):
         if int(descriptor.get("control_generation", 0)) < getattr(self, "control_generation", 0):
             return None
         received_ns = int(descriptor.get("_host_received_ns", time.monotonic_ns()))
-        copy_started = time.monotonic_ns()
+        copy_started = time.perf_counter_ns()
         name = descriptor["map_name"]
         if name not in self.maps:
             for old in self.maps.values():
@@ -122,13 +147,33 @@ class BridgeClient:
             return None
         metadata = dict(descriptor["frame"])
         metadata["received_ns"] = received_ns
-        duration_ms = (time.monotonic_ns() - copy_started) / 1e6
+        duration_ms = (time.perf_counter_ns() - copy_started) / 1e6
         if hasattr(self, "copy_times_ms"):
             self.copy_times_ms.append(duration_ms)
             del self.copy_times_ms[:-200]
         metadata["metadata"] = {**metadata.get("metadata", {}),
                                 "host_mapping_copy_ms": duration_ms,
                                 "transport_received_ns": received_ns}
+        callback_ms = metadata["metadata"].get("callback_started_unix_ms")
+        host_ms = descriptor.get("_host_received_unix_ms")
+        if callback_ms is not None and host_ms is not None:
+            duration = float(host_ms) - float(callback_ms)
+            if 0 <= duration < 60_000:
+                metadata["metadata"]["callback_to_host_receive_ms"] = duration
+                metadata["metadata"]["latency_clock"] = "host_wall_clock_estimate"
+        received_perf = descriptor.get("_host_received_perf_ns")
+        if received_perf is not None:
+            metadata["metadata"]["transport_received_perf_ns"] = int(received_perf)
+        offset = getattr(self, "clock_offset_ns", None)
+        ticks = metadata["metadata"].get("callback_started_ticks")
+        frequency = metadata["metadata"].get("callback_clock_frequency")
+        if offset is not None and ticks is not None and frequency and received_perf is not None:
+            callback_perf = int(ticks) * 1_000_000_000 // int(frequency) + offset
+            duration = (int(received_perf) - callback_perf) / 1e6
+            if 0 <= duration < 60_000:
+                metadata["metadata"]["callback_to_host_receive_ms"] = duration
+                metadata["metadata"]["latency_clock"] = "startup_synchronized_high_resolution"
+                metadata["metadata"]["latency_clock_uncertainty_ms"] = self.clock_uncertainty_ms
         if descriptor.get("preview_only"):
             return PreviewFrame(pixels=pixels, **metadata)
         return Frame(pixels=pixels, **metadata)
@@ -146,7 +191,9 @@ class BridgeClient:
         except RuntimeError:
             pass
         try:
-            self.process.wait(timeout=3)
+            # Public vendor setup restoration may take several seconds. Do not
+            # kill the bridge underneath a normal format/settings restore.
+            self.process.wait(timeout=25)
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait(timeout=2)

@@ -19,4 +19,7 @@ tmp/
 *SFConflict*
 docs/
 output/
+reports/
+experiments/**/bin/
+experiments/**/obj/
 

@@ -10,17 +10,25 @@ from scipy import ndimage, optimize, spatial
 
 @dataclass(frozen=True)
 class FitSettings:
+    algorithm: str = "laserbeamsize"
     boundary_fraction: float = .135
     center_mode: str = "boundary"
     min_snr: float = 12.0
     ambiguity_ratio: float = .25
     max_points: int = 1800
+    adaptive_enabled: bool = True
+    sampling_margin: float = .03
+    sampling_hysteresis: float = .05
 
     def __post_init__(self):
+        if self.algorithm not in ("laserbeamsize", "geometry"):
+            raise ValueError("未知定位算法")
         if not .03 <= self.boundary_fraction <= .80:
             raise ValueError("边界强度须在3%到80%之间")
         if self.center_mode not in ("boundary", "area"):
             raise ValueError("未知的几何中心模式")
+        if not 0 <= self.sampling_margin < .3 or not 0 <= self.sampling_hysteresis < .3:
+            raise ValueError("采样工程余量和滞回须在0到30%之间")
 
 
 DEFAULT_SETTINGS = FitSettings()
@@ -49,7 +57,7 @@ def _background(data):
         median = float(np.median(residual[selected]))
         noise = max(.15, 1.4826 * float(np.median(np.abs(residual[selected] - median))))
         selected = (residual < 3 * noise) & (residual > -3 * noise)
-    y, x = np.mgrid[:h, :w]
+    y, x = np.ogrid[:h, :w]
     return plane[0] + plane[1] * x / w + plane[2] * y / h, noise
 
 
@@ -61,7 +69,9 @@ def _crossings(signal, level, filled):
         b = signal[1:, :] if axis == 0 else signal[:, 1:]
         ma = filled[:-1, :] if axis == 0 else filled[:, :-1]
         mb = filled[1:, :] if axis == 0 else filled[:, 1:]
-        yy, xx = np.nonzero((ma != mb) & ((a - level) * (b - level) <= 0))
+        yy, xx = np.nonzero(ma != mb)
+        crosses = (a[yy, xx] - level) * (b[yy, xx] - level) <= 0
+        yy, xx = yy[crosses], xx[crosses]
         delta = (level - a[yy, xx]) / (b[yy, xx] - a[yy, xx])
         points.append(np.column_stack((xx + (delta if axis == 1 else 0), yy + (delta if axis == 0 else 0))))
     return np.concatenate(points)
@@ -90,7 +100,7 @@ def fit_beam(frame: Frame, selection=None, settings: FitSettings = DEFAULT_SETTI
     roi = (x0, y0, x1, y1)
     if x1 - x0 < 9 or y1 - y0 < 9:
         return fail("选择区域过小", roi)
-    raw = frame.pixels[y0:y1, x0:x1].astype(float)
+    raw = frame.pixels[y0:y1, x0:x1].astype(float, copy=False)
     background, noise = _background(raw)
     corrected = raw - background
     # Isolated bad pixels cannot define the peak or the outer edge.
@@ -109,15 +119,12 @@ def fit_beam(frame: Frame, selection=None, settings: FitSettings = DEFAULT_SETTI
     reference_level = peak * math.exp(-2)
     reference_labels, reference_count = ndimage.label(signal >= reference_level, structure)
     indices = range(1, reference_count + 1)
-    energies = ndimage.sum(np.maximum(signal, 0), reference_labels, indices)
+    flat_labels = reference_labels.ravel()
+    energies = np.bincount(flat_labels, weights=np.maximum(signal, 0).ravel(), minlength=reference_count + 1)[1:]
     if not len(energies):
         return fail("未找到主光斑", roi)
     primary = int(np.argmax(energies)) + 1
     reference = reference_labels == primary
-    reference_areas = ndimage.sum(np.ones_like(signal), reference_labels, indices)
-    reference_peaks = ndimage.maximum(signal, reference_labels, indices)
-    ambiguous = any(i + 1 != primary and reference_areas[i] >= 9
-                    and reference_peaks[i] > reference_level + 5 * noise for i in range(reference_count))
     ry, rx = np.nonzero(reference)
     if len(rx) < 30:
         return fail("光斑采样不足", roi)
@@ -205,7 +212,7 @@ def fit_beam(frame: Frame, selection=None, settings: FitSettings = DEFAULT_SETTI
     for occupied in np.tile(covered, 2):
         gap = 0 if occupied else gap + 1
         longest_gap = max(longest_gap, gap)
-    y, x = np.mgrid[:raw.shape[0], :raw.shape[1]]
+    y, x = np.ogrid[:raw.shape[0], :raw.shape[1]]
     u, v = c * (x - cx) + s * (y - cy), -s * (x - cx) + c * (y - cy)
     ideal = (u / major) ** 2 + (v / minor) ** 2 <= 1
     missing = float(np.count_nonzero(ideal & ~filled) / max(ideal.sum(), 1))
@@ -233,8 +240,6 @@ def fit_beam(frame: Frame, selection=None, settings: FitSettings = DEFAULT_SETTI
         valid, reason = False, "光斑饱和；虚线圈仅供找光，请等待降低曝光"
     elif touches:
         valid, reason = False, "光斑被画面或选择区域截断"
-    elif ambiguous or len(distinct) > 2:
-        valid, reason = False, "1/e²处分离的光斑或超过两个主峰，请框选单个主光斑"
     elif not solution.success or minor < 2 or holes > .20 or (not bimodal and (rms > .04 or coverage < .80 or longest_gap > 5 or missing > .15)):
         valid, reason = False, "明显遮挡、边界不足或拟合不可靠，暂停测量"
     if scale is None:

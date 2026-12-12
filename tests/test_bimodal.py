@@ -28,10 +28,10 @@ def test_connected_pairs_are_valid_geometrical_envelopes(distance, angle, mode):
 
 
 @pytest.mark.parametrize("fraction", [.03, .135, .3, .5, .8])
-def test_separation_is_assessed_at_one_over_e_squared_not_display_level(fraction):
+def test_separation_does_not_veto_geometric_alternative_at_display_levels(fraction):
     fit = fit_beam(pair(51), settings=FitSettings(boundary_fraction=fraction))
-    assert not fit.valid
-    assert "分离" in fit.reason
+    assert fit.valid == (fraction != .03),fit.reason
+    assert '分离' not in fit.reason
 
 
 @pytest.mark.parametrize("fraction", [.135, .3, .5, .8])
@@ -48,11 +48,12 @@ def test_unequal_connected_peaks_can_be_fitted(ratio):
     assert 137.5 < fit.center_x < 172.5
 
 
-def test_three_peaks_and_saturation_remain_invalid():
+def test_peak_count_is_not_a_veto_and_saturation_remains_invalid():
     frames = [image_frame(center=(x,120),radii=(15,15),amplitude=1700) for x in (130,151.5,173)]
     pixels = sum(f.pixels for f in frames)-24
     fit = fit_beam(replace(frames[0], pixels=pixels.astype(np.float32)))
     assert not fit.valid
-    assert "两个" in fit.reason
+    assert '拟合不可靠' in fit.reason  # Shape quality still applies to the backup fitter.
+    assert '两个' not in fit.reason
     saturated = replace(pair(), pixels=np.clip(pair().pixels*3,0,4095).astype(np.float32))
     assert not fit_beam(saturated).valid

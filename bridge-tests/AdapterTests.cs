@@ -24,20 +24,64 @@ namespace BeamicPro.Bridge
         public bool IsBaselineCalibrated => false;
         public bool IsFrameCalibrated => false;
         public double BaseLineOffset => 0;
+        public int[] FrameData => ((double[])DoubleData).Select(v => (int)Math.Round(v * 256)).ToArray();
+        public double SingleDoubleData(uint x, uint y) => ((double[])DoubleData)[y * Width + x];
     }
     internal sealed class FakeInfo { public string Comment => "fake"; public string[] PartitionNames => new string[0]; }
     internal sealed class FakeSource {
-        public string DataSource => "Fake camera";
+        public string DataSource { get; set; } = "Fake camera";
+        public string[] DataSourceList { get; set; } = new[] { "Fake camera" };
         public string Status => "RUNNING";
         public Action DuringControl;
         public void Start() { DuringControl?.Invoke(); }
         public void Stop() { DuringControl?.Invoke(); }
+    }
+    internal enum FakeEgbDesignator { EXPOSURE, GAIN, BLACKLEVEL }
+    internal sealed class FakeEgb {
+        public double Exposure = 10006;
+        public double Gain = 3, BlackLevel = 17;
+        public double ExposureStep, ExposureReadbackError;
+        public double? UiExposureIncrement;
+        public double Get(FakeEgbDesignator kind) => kind == FakeEgbDesignator.EXPOSURE ? Exposure : kind == FakeEgbDesignator.GAIN ? Gain : BlackLevel;
+        public double RangeMin(FakeEgbDesignator kind) => 14;
+        public double RangeMax(FakeEgbDesignator kind) => 400000;
+        public double Increment(FakeEgbDesignator kind) => kind == FakeEgbDesignator.EXPOSURE ? (UiExposureIncrement ?? ExposureStep) : 0;
+        public void Set(FakeEgbDesignator kind, double value) {
+            if (kind == FakeEgbDesignator.EXPOSURE) Exposure = (ExposureStep > 0 ? Math.Floor(value / ExposureStep) * ExposureStep : value) + ExposureReadbackError;
+            else if (kind == FakeEgbDesignator.GAIN) Gain = value;
+            else BlackLevel = value;
+        }
+    }
+    internal sealed class FakeCalibration {
+        public bool AutoXIsEnabled { get; set; } = true;
+        public void DisableAutoX() { AutoXIsEnabled = false; }
+        public void EnableAutoX() { AutoXIsEnabled = true; }
     }
     internal sealed class FakeApp
     {
         public FakeFrame ResultsPriorityFrame { get; } = new FakeFrame();
         public FakeInfo FrameInfoResults { get; } = new FakeInfo();
         public FakeSource DataSource { get; } = new FakeSource();
+        public FakeEgb EGB { get; } = new FakeEgb();
+        public FakeCalibration Calibration { get; } = new FakeCalibration();
+        public FakeSetup SaveLoadSetup { get; }
+        public FakeProcessor Processor { get; } = new FakeProcessor();
+        public FakeApp() { SaveLoadSetup = new FakeSetup(this); }
+    }
+    internal sealed class FakeProcessor { public int Averaging { get; set; } = 2; public int Summing { get; set; } = 1; }
+    internal sealed class FakeSetup {
+        private readonly FakeApp app;
+        public int Loads;
+        public bool ChangeSource;
+        public FakeSetup(FakeApp app) { this.app = app; }
+        public string SaveSetup(string path) { File.WriteAllText(path, "opaque mock setup"); return "SUCCESS"; }
+        public string LoadSetup(string path) {
+            Loads++;
+            app.EGB.Exposure = 200; app.EGB.Gain = 25; app.EGB.BlackLevel = 0;
+            app.Processor.Averaging = 4;
+            if (ChangeSource) app.DataSource.DataSource = "Other camera";
+            return "SUCCESS";
+        }
     }
 
     internal static class AdapterTests
@@ -81,6 +125,20 @@ namespace BeamicPro.Bridge
                 var owned = NativeRaster.Own(source, 3, 2);
                 source[0] = 999;
                 Check(((double[])owned)[0] == 1.00000000000001, "Snapshot owns original precision before callback returns");
+                var range = NativeRaster.Range(new double[] { -12.25, 0, 1.00000000000001, 9000 });
+                Check(range[0] == -12.25 && range[1] == 9000, "Range retains corrected negative and fractional doubles");
+                Reject(() => NativeRaster.Range(new double[] { 1, Double.NaN }), "Range rejects NaN");
+                Reject(() => NativeRaster.Range(new double[] { Double.PositiveInfinity }), "Range rejects infinity");
+                var fixedPoint = new int[] { -1234567, 0, 1, Int32.MaxValue, Int32.MinValue };
+                foreach (int shift in new[] { 0, 1, 16, 30, 31 }) {
+                    int factor = 1 << shift;
+                    var expected = fixedPoint.Select(v => (double)v / factor).ToArray();
+                    var reconstructed = NativeRaster.Reconstruct(fixedPoint, 0, expected[0], out var recoveredFactor);
+                    Check(recoveredFactor == factor && NativeRaster.ExactlyEqual(reconstructed, expected),
+                        "Public-sample reconstruction preserves signed, fractional, zero and extreme values at shift " + shift);
+                }
+                Reject(() => NativeRaster.Reconstruct(fixedPoint, 0, 1.23, out var _), "Unknown normalization must fall back");
+                Check(!NativeRaster.ExactlyEqual(new[] { 0.0 }, new[] { -0.0 }), "Exact raster comparison detects signed zero differences");
                 var mailbox = new SnapshotMailbox();
                 mailbox.Put(new NativeSnapshot { SnapshotId = 1 });
                 mailbox.Put(new NativeSnapshot { SnapshotId = 2 });
@@ -93,6 +151,19 @@ namespace BeamicPro.Bridge
                 gate.Leave(); gate.Close(); gate.Open();
                 Check(gate.TryEnter(), "Gate resumes after control"); gate.Leave();
 #if NETFRAMEWORK
+                using (var mapping = MemoryMappedFile.CreateNew(null, 64))
+                using (var view = mapping.CreateViewAccessor()) {
+                    var exact = new double[,] { { -12.25, 1.00000000000001 }, { 9, 1234.56789012345 } };
+                    NativeRaster.Write(view, 8, exact);
+                    var recovered = new double[4];
+                    view.ReadArray(8, recovered, 0, 4);
+                    Check(recovered.SequenceEqual(exact.Cast<double>()), "Direct mapped write preserves double precision and 2D raster order");
+                    Reject(() => NativeRaster.Write(view, view.Capacity - 24, exact), "Direct mapped write enforces view bounds");
+                }
+                ExerciseLosslessFallback();
+                ExercisePreviewExposure();
+                ExerciseSourceSelection();
+                ExerciseCameraFormats();
                 ExerciseBridge(app);
 #endif
                 Console.WriteLine("Bridge adapter checks passed: " + assertions);
@@ -101,9 +172,125 @@ namespace BeamicPro.Bridge
         }
 
 #if NETFRAMEWORK
+        private static void ExerciseCameraFormats() {
+            string directory = Path.Combine(Path.GetTempPath(), "beamic-format-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            try {
+                var app = new FakeApp();
+                string bin = Path.Combine(directory, "bin.bgSetup"), full = Path.Combine(directory, "full.bgSetup");
+                File.WriteAllText(bin, "binning preset"); File.WriteAllText(full, "full preset");
+                var profile = new DeviceProfile { binningSetupPath = bin, fullFrameSetupPath = full,
+                    fullFrameWidth = 6, fullFrameHeight = 4, formatSourcePrefix = "Fake ", formatStateDirectory = directory, binningPresetVerified = true };
+                var formats = new CameraFormats(app, profile);
+                formats.Apply("binning");
+                Check(formats.Factor == 2 && formats.Mode == "binning", "Binning policy applied through public setup API");
+                Check(app.EGB.Exposure == 10006 && app.EGB.Gain == 3 && app.EGB.BlackLevel == 17 && app.Calibration.AutoXIsEnabled,
+                    "Preset loading preserves exposure, gain, black level and AutoX");
+                Check(app.Processor.Averaging == 2, "Preset loading preserves processing settings");
+                Check(!formats.AcceptDimensions(6, 4) && formats.AcceptDimensions(3, 2), "Old dimensions cannot pass the binning gate");
+                formats.Apply("binning");
+                Check(app.SaveLoadSetup.Loads == 1, "Already active format does not reload a vendor setup");
+                formats.Apply("full");
+                Check(formats.AcceptDimensions(6, 4) && !formats.AcceptDimensions(3, 2), "Full format rejects old binned dimensions");
+                formats.Restore();
+                Check(app.EGB.Gain == 3 && app.EGB.BlackLevel == 17 && app.Calibration.AutoXIsEnabled, "Close restores original EGB and AutoX");
+                Check(app.Processor.Averaging == 2, "Close restores the original processing settings");
+                app.DataSource.DataSource = "Other camera";
+                int loads = app.SaveLoadSetup.Loads;
+                Reject(() => formats.Apply("binning"), "Changed source cannot receive the original camera presets");
+                var failedRestore = new JavaScriptSerializer().Serialize(formats.Restore());
+                Check(app.SaveLoadSetup.Loads == loads && failedRestore.Contains("\"restored\":false"), "Disconnected camera restoration never loads onto another camera");
+                app.DataSource.DataSource = "Fake camera";
+                app.SaveLoadSetup.ChangeSource = true;
+                Reject(() => formats.Apply("binning"), "Source fallback during LoadSetup must reject acquisition");
+                var stepped = new FakeApp();
+                stepped.EGB.ExposureStep = 13;
+                var quantized = new CameraFormats(stepped, profile);
+                quantized.Apply("binning");
+                Check(Math.Abs(stepped.EGB.Exposure - 10006) <= 13 && stepped.Calibration.AutoXIsEnabled,
+                    "One reported hardware increment is accepted and AutoX is preserved");
+                stepped.EGB.ExposureReadbackError = 1000;
+                Reject(() => quantized.Apply("full"), "A readback mismatch larger than hardware increment is rejected");
+                Check(stepped.Calibration.AutoXIsEnabled, "Failed readback validation still restores the original AutoX state");
+            } finally { Directory.Delete(directory, true); }
+        }
         private static readonly BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
         private static void Set(Bridge bridge, string name, object value) => typeof(Bridge).GetField(name, Private).SetValue(bridge, value);
         private static object Call(Bridge bridge, string name) => typeof(Bridge).GetMethod(name, Private).Invoke(bridge, null);
+        private static void ExerciseSourceSelection() {
+            var app = new FakeApp();
+            var profile = new DeviceProfile();
+            using (var bridge = new Bridge(profile, TextWriter.Null)) {
+                Set(bridge, "app", app);
+                Call(bridge, "SelectConfiguredSource");
+                Check(app.DataSource.DataSource == "Fake camera", "Default profile preserves selected camera");
+                profile.sourceName = "Other camera";
+                Reject(() => Call(bridge, "SelectConfiguredSource"), "Configured source cannot replace a different selected camera");
+                app.DataSource.DataSource = "";
+                Reject(() => Call(bridge, "SelectConfiguredSource"), "Configured source must occur in the public source list");
+                Check(app.DataSource.DataSource == "", "Missing configured camera leaves selection unchanged");
+                profile.sourceName = "Fake camera";
+                Call(bridge, "SelectConfiguredSource");
+                Check(app.DataSource.DataSource == "Fake camera", "Empty instance reconnects only the explicitly configured camera");
+                Call(bridge, "SelectConfiguredSource");
+                Check(app.DataSource.DataSource == "Fake camera", "An already matching camera stays selected");
+            }
+        }
+        private static void ExerciseLosslessFallback() {
+            var profile = new DeviceProfile { losslessFrameData = true, losslessAssemblyVersion = "test", losslessAutomationSha256 = "abc" };
+            using (var bridge = new Bridge(profile, TextWriter.Null)) {
+                Set(bridge, "verifiedVersion", "test"); Set(bridge, "automationSha256", "abc");
+                var frame = new FakeFrame { DoubleData = new double[] { -1, 0, .5, 1.75, 2.5, 3 } };
+                Func<string, object> read = path => VendorAccess.Value(frame, path.Substring("ResultsPriorityFrame.".Length));
+                var method = typeof(Bridge).GetMethod("ReadPixels", Private);
+                var arguments = new object[] { frame, read, 3, 2, "Fake", false };
+                var result = (double[])method.Invoke(bridge, arguments);
+                Check((bool)arguments[5] && NativeRaster.ExactlyEqual(result, (double[])frame.DoubleData), "Public API fast path is bit-exact on its validation frame");
+                Check((int)typeof(Bridge).GetField("losslessCompared", Private).GetValue(bridge) == 1, "Fast path records full frame verification");
+                frame.DoubleData = new double[] { 1.23, 0, .5, 1.75, 2.5, 3 };
+                arguments[5] = false;
+                result = (double[])method.Invoke(bridge, arguments);
+                Check(!(bool)arguments[5] && Object.ReferenceEquals(result, frame.DoubleData), "Unknown sample scaling falls back to original DoubleData");
+                Check((bool)typeof(Bridge).GetField("losslessDisabled", Private).GetValue(bridge), "Failed optimization stays disabled for the connection");
+            }
+        }
+        private static void ExercisePreviewExposure() {
+            var app = new FakeApp();
+            using (var bridge = new Bridge(new DeviceProfile(), TextWriter.Null)) {
+                Set(bridge, "app", app); Set(bridge, "exposureControl", true);
+                Set(bridge, "canRestoreAutoX", true); Set(bridge, "unitToUs", 1.0);
+                var capabilities = new Dictionary<string, object> { ["preview_only"] = true, ["exposure_verified"] = false, ["ready"] = false };
+                Set(bridge, "capabilities", capabilities);
+                Reject(() => bridge.Command(new Dictionary<string, object> { ["method"] = "set_preview_exposure", ["exposure_us"] = 14 }), "Preview setting needs explicit purpose");
+                bridge.Command(new Dictionary<string, object> { ["method"] = "set_preview_exposure", ["purpose"] = "preview", ["exposure_us"] = 0 });
+                Check(app.EGB.Exposure == 14 && !app.Calibration.AutoXIsEnabled, "Preview changes only exposure and explicitly disables AutoX");
+                Check((bool)capabilities["preview_only"] && !(bool)capabilities["ready"] && !(bool)capabilities["exposure_verified"], "Preview exposure never promotes metrology readiness");
+                Check(!(bool)capabilities["vendor_auto_x_enabled"], "Preview capabilities report the read-back AutoX state");
+                Reject(() => bridge.Command(new Dictionary<string, object> { ["method"] = "set_preview_exposure", ["purpose"] = "preview", ["exposure_us"] = 1 }), "Preview exposure enforces device limits");
+            }
+            Check(app.EGB.Exposure == 10006 && app.Calibration.AutoXIsEnabled, "Preview session restores original exposure and AutoX");
+            app = new FakeApp();
+            using (var bridge = new Bridge(new DeviceProfile(), TextWriter.Null)) {
+                Set(bridge, "app", app); Set(bridge, "exposureControl", true);
+                Set(bridge, "canRestoreAutoX", true); Set(bridge, "unitToUs", 1.0);
+                Set(bridge, "capabilities", new Dictionary<string, object>());
+                Set(bridge, "paused", false);
+                app.EGB.UiExposureIncrement = 391; // Same UI increment as the SP932U.
+                app.EGB.ExposureReadbackError = 5;
+                var reply = bridge.Command(new Dictionary<string, object> { ["method"] = "set_preview_exposure", ["purpose"] = "preview", ["exposure_us"] = 400000 });
+                Check(app.EGB.Exposure == 399995, "Upper boundary rounding is corrected inward, not accepted out of range");
+                Check(Convert.ToInt32(VendorAccess.Value(reply, "boundary_retry_count")) == 1, "Boundary correction uses one bounded retry");
+                Check(Convert.ToDouble(VendorAccess.Value(reply, "effective_maximum_us")) == 399995, "Read-back usable ceiling is returned for the preview controller");
+                Check(!(bool)typeof(Bridge).GetField("paused", Private).GetValue(bridge), "A corrected exposure keeps acquisition accepting");
+                app.EGB.ExposureReadbackError = -5;
+                bridge.Command(new Dictionary<string, object> { ["method"] = "set_preview_exposure", ["purpose"] = "preview", ["exposure_us"] = 0 });
+                Check(app.EGB.Exposure == 19, "Lower boundary rounding is also corrected inside the original range");
+                app.EGB.ExposureReadbackError = 10000;
+                Reject(() => bridge.Command(new Dictionary<string, object> { ["method"] = "set_preview_exposure", ["purpose"] = "preview", ["exposure_us"] = 400000 }), "Large readback errors remain rejected");
+                Check((bool)typeof(Bridge).GetField("paused", Private).GetValue(bridge), "An uncorrectable control error remains explicitly paused");
+                app.EGB.ExposureReadbackError = 0;
+            }
+        }
         private static void Until(Func<bool> condition) {
             var deadline = DateTime.UtcNow.AddSeconds(5);
             while (!condition()) {
@@ -133,6 +320,10 @@ namespace BeamicPro.Bridge
                 thread.Start();
                 Until(() => count() == 1);
                 var json = new JavaScriptSerializer();
+                long controlBefore = (long)typeof(Bridge).GetField("controlGeneration", Private).GetValue(bridge);
+                object clock = bridge.Command(new Dictionary<string, object> { ["method"] = "clock" });
+                Check(Convert.ToInt64(VendorAccess.Value(clock, "frequency")) > 0 && controlBefore == (long)typeof(Bridge).GetField("controlGeneration", Private).GetValue(bridge),
+                    "Clock synchronization is read-only and never creates a frame-control transition");
                 var message = output().Split('\n').Where(l => l.Contains("\"type\":\"frame\""))
                     .Select(l => json.Deserialize<Dictionary<string, object>>(l)).First();
                 var descriptor = (Dictionary<string, object>)message["descriptor"];
@@ -140,6 +331,18 @@ namespace BeamicPro.Bridge
                 Check((bool)descriptor["preview_only"], "Default profile remains preview only");
                 Check((string)descriptor["dtype"] == "<f8", "Raw transport keeps original SDK precision");
                 Check(frame["exposure_us"] == null && frame["full_scale"] == null, "Unknown exposure/scale remain null");
+                var metadata = (Dictionary<string, object>)frame["metadata"];
+                Check(Convert.ToDouble(metadata["preview_nominal_ceiling"]) == 4095 && !(bool)metadata["preview_ceiling_verified"],
+                    "Nominal ADC reference is explicitly preview-only");
+                Check(NativeRaster.PreviewExposureTolerance(56, 14, 391) == 14,
+                      "Preview accepts small device readback rounding at short exposures");
+                Check(NativeRaster.PreviewExposureTolerance(50000, 14, 391) == 250,
+                      "Preview rounding retains the relative readback bound at long exposures");
+                Check(NativeRaster.PreviewCeiling(12, true, false, 0, 1) == null
+                      && NativeRaster.PreviewCeiling(12, false, true, 0, 1) == null
+                      && NativeRaster.PreviewCeiling(12, false, false, 1, 1) == null
+                      && NativeRaster.PreviewCeiling(12, false, false, 0, 2) == null,
+                    "Calibration, offset and summation cannot masquerade as a nominal ADC raster");
                 using (var map = MemoryMappedFile.OpenExisting((string)descriptor["map_name"]))
                 using (var view = map.CreateViewAccessor()) {
                     var offset = Convert.ToInt64(descriptor["offset"]);

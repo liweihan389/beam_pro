@@ -9,6 +9,21 @@ namespace BeamicPro.Bridge
     // This adapter is also exercised against a fake BeamMic-shaped API, without vendor DLLs.
     internal static class VendorAccess
     {
+        public static object Call(object target, string name, params object[] arguments) {
+            var method = target.GetType().GetMethods().Concat(target.GetType().GetInterfaces().SelectMany(i => i.GetMethods()))
+                .FirstOrDefault(m => m.Name == name && m.GetParameters().Length == arguments.Length);
+            if (method == null) throw new MissingMethodException(target.GetType().FullName, name);
+            return method.Invoke(target, arguments);
+        }
+        public static void Set(object root, string path, object value) {
+            int dot = path.LastIndexOf('.');
+            object target = dot < 0 ? root : Value(root, path.Substring(0, dot));
+            string name = dot < 0 ? path : path.Substring(dot + 1);
+            var type = target.GetType();
+            var property = type.GetProperty(name) ?? type.GetInterfaces().Select(i => i.GetProperty(name)).FirstOrDefault(p => p != null);
+            if (property == null || !property.CanWrite) throw new MissingMemberException(type.FullName, name);
+            property.SetValue(target, Convert.ChangeType(value, property.PropertyType, CultureInfo.InvariantCulture), null);
+        }
         public static object Value(object root, string path)
         {
             if (String.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("No member path configured");

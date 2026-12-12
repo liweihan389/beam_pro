@@ -29,9 +29,10 @@ class Latest:
 
 
 class RateMeter:
-    def __init__(self):
+    def __init__(self, window_seconds=2.0):
         self.times = deque()
         self.last_id = None
+        self.window_seconds = max(2.0, float(window_seconds))
 
     def add(self, identity, now=None):
         if identity == self.last_id:
@@ -42,7 +43,7 @@ class RateMeter:
         self._trim(now)
 
     def _trim(self, now):
-        while self.times and self.times[0] < now - 2:
+        while self.times and self.times[0] < now - self.window_seconds:
             self.times.popleft()
 
     @property

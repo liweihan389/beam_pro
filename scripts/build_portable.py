@@ -93,6 +93,7 @@ def main():
                 target.write_bytes(archive.read(item))
     assets = destination / "assets"
     shutil.copytree(ROOT / "plugins", assets / "plugins", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*SFConflict*"))
+    shutil.copytree(ROOT / "third-party", assets / "third-party")
     (assets / "wheels").mkdir()
     for wheel in sdk_wheels:
         shutil.copy2(wheel, assets / "wheels" / wheel.name)

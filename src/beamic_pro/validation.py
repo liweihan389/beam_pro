@@ -93,7 +93,7 @@ def showcase_cases():
     neck = defect("necked_pair","1/e²处细颈连接的双峰",wide_a.frame.pixels+wide_b.frame.pixels-30,True)
     neck.center=(155.5,120)
     apart_b = clean_case(seed=18,center=(190,120),radii=(20,15),amplitude=1800)
-    separated = defect("separated_pair","1/e²处分离的两光斑",a.frame.pixels+apart_b.frame.pixels-30,False)
+    separated = defect("separated_pair","分离光斑（不按峰数拒测）",a.frame.pixels+apart_b.frame.pixels-30,True)
     separated.center=None
     triple_frames=[clean_case(seed=20+i,center=(x,120),radii=(15,15),amplitude=1600) for i,x in enumerate((130,151.5,173))]
     triple=defect("triple","三个连接主峰",sum(c.frame.pixels for c in triple_frames)-60,False)

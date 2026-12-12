@@ -148,3 +148,36 @@ def test_report_refreshes_runtime_diagnostics_before_writing(application, tmp_pa
         assert report["application_version"] == __version__
     finally:
         window.close()
+
+
+def test_bridge_clock_sync_uses_lowest_roundtrip_and_reports_bound(monkeypatch):
+    from beamic_pro.bridge_client import BridgeClient
+    client = object.__new__(BridgeClient)
+    starts = [1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000]
+    durations = [100_000, 30_000, 50_000, 80_000, 40_000]
+    readings = iter(value for start, duration in zip(starts, durations) for value in (start, start + duration))
+    monkeypatch.setattr('beamic_pro.bridge_client.time.perf_counter_ns', lambda: next(readings))
+    replies = iter({'ticks': start + duration // 2 - 1234, 'frequency': 1_000_000_000, 'high_resolution': True}
+                   for start, duration in zip(starts, durations))
+    client.command = lambda method: next(replies)
+    client.synchronize_clock()
+    assert client.clock_offset_ns == 1234
+    assert client.clock_uncertainty_ms == .015
+
+
+def test_bridge_frame_is_not_held_by_a_second_ui_rate_limit(application, tmp_path, monkeypatch):
+    import beamic_pro.app as app_module
+    class FakeBridge:
+        def close(self):
+            pass
+    monkeypatch.setattr(app_module, 'BridgeClient', FakeBridge)
+    window = app_module.Window(tmp_path)
+    try:
+        window.source = FakeBridge()
+        frame = preview()
+        window.next_render = time.monotonic() + 100
+        window.frames.put((window.source_generation, frame))
+        window.tick()
+        assert window.last_frame is frame
+    finally:
+        window.close()

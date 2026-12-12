@@ -16,7 +16,7 @@ def main():
     excluded = {'.venv', '.tools', 'build', 'dist', '__pycache__', '.pytest_cache', '.ruff_cache',
                 '.local-state', '.build-venv', '.git', 'obj', 'tmp', 'bin'}
     if not args.include_docs:
-        excluded.update({'docs', 'output'})
+        excluded.update({'docs', 'output', 'reports'})
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for path in ROOT.rglob('*'):
             relative = path.relative_to(ROOT)

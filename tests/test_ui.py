@@ -23,7 +23,7 @@ def test_live_demo_render_fit_and_plugin_activation(application, tmp_path):
         assert window.activate("basic_analysis")
         assert window.activate("alignment")
         pump(application, 1)
-        assert "13.5%" in window.plugin_states.get("basic_analysis", {}).get("text", "")
+        assert "D4σ" in window.plugin_states.get("basic_analysis", {}).get("text", "")
         window.start_alignment()
         pump(application, .3)
         assert "近处" in window.guidance_text.text()
@@ -100,18 +100,24 @@ def test_fixed_reference_does_not_freeze_measurement_or_plugin_targets(applicati
 
 def test_definition_change_resets_alignment_and_settings_persist(application, tmp_path):
     window = Window(tmp_path, demo=True)
+    window.algorithm_input.setCurrentIndex(1)
     window.show()
     try:
         pump(application, 1.5)
         window.start_alignment()
         pump(application, .3)
         window.send_action("record")
-        pump(application, 1.4)
+        deadline = time.monotonic() + 5
+        while "近处蓝光" not in window.guidance_text.text() and time.monotonic() < deadline:
+            pump(application, .05)
         assert "近处蓝光" in window.guidance_text.text()
         window.fixed_circle_button.click()
         window.center_input.setCurrentIndex(1)
         window.boundary_input.setValue(30)
-        pump(application, .3)
+        deadline = time.monotonic() + 5
+        while (window.last_fit is None or window.last_fit.center_mode != "area"
+               or window.last_fit.boundary_fraction != .3) and time.monotonic() < deadline:
+            pump(application, .05)
         assert window.capture is None
         assert window.view.fixed_fit is None
         assert "先遮蓝光" in window.guidance_text.text()

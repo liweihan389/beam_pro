@@ -56,7 +56,7 @@ def test_exposure_controller_waits_for_acknowledged_frame():
     assert controller.inspect(old) is None
     assert not controller.state.stable
     for i in range(2, 5):
-        frame = image_frame(exposure=500, epoch=2, frame_id=i, amplitude=3276)
+        frame = image_frame(exposure=500, epoch=2, frame_id=i, amplitude=4000)
         assert controller.inspect(frame) is None
     assert controller.state.stable
     assert controller.state.epoch == 2

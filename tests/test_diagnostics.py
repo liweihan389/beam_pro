@@ -116,6 +116,25 @@ def test_scaled_preview_keeps_original_scene_coordinates(application, good_fit):
         view.close()
 
 
+def test_large_preview_does_not_recolor_on_fit_and_keeps_numeric_pixels(application, good_fit):
+    from beamic_pro.view import BeamView
+    frame=image_frame(shape=(769,1025),center=(512,384))
+    original=frame.pixels.copy()
+    view=BeamView()
+    view.resize(1800,1000)
+    try:
+        view.set_image(frame)
+        count=len(view.render_times_ms)
+        assert view.render_shape[1]<=800
+        assert not view.image_item.pixmap().isNull()
+        view.set_image(frame,replace(good_fit,frame_id=frame.frame_id))
+        assert len(view.render_times_ms)==count
+        np.testing.assert_array_equal(frame.pixels,original)
+        assert view.sceneRect().width()==1025
+    finally:
+        view.close()
+
+
 def test_old_control_generation_and_float64_transport():
     from beamic_pro.bridge_client import BridgeClient
     client = object.__new__(BridgeClient)

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace BeamicPro.Bridge
@@ -52,6 +54,52 @@ namespace BeamicPro.Bridge
 
     internal static class NativeRaster
     {
+        // EGB.Increment is a UI increment, not a proven hardware lattice.
+        // Only the preview setter tolerates small device rounding; it returns
+        // the actual readback and never certifies exposure/frame association.
+        public static double PreviewExposureTolerance(double requested, double minimum, double increment) {
+            return Math.Max(Math.Max(.001, requested * .005), Math.Min(increment / 2, minimum));
+        }
+        // A setting at RangeMax may round to the next physical camera step.
+        // Do not accept an out-of-range readback. Probe inward by a bounded
+        // amount, then validate the actual setting again with the same limits.
+        public static double? PreviewExposureInwardRetry(double request, double actual, double minimum, double maximum, double tolerance) {
+            if (Double.IsNaN(actual) || Double.IsInfinity(actual) || actual <= 0) return null;
+            double next;
+            if (actual > maximum && actual - maximum <= tolerance)
+                next = Math.Max(minimum, request - Math.Max(10, actual - maximum + 1));
+            else if (actual < minimum && minimum - actual <= tolerance)
+                next = Math.Min(maximum, request + Math.Max(10, minimum - actual + 1));
+            else return null;
+            return Math.Abs(next - request) > .000001 ? (double?)next : null;
+        }
+        // Nominal ADC reference for preview control only, never metrology.
+        public static double? PreviewCeiling(int bits, bool baselineCalibrated, bool frameCalibrated,
+                                              double baselineOffset, int summing) {
+            if (bits < 1 || bits > 24 || baselineCalibrated || frameCalibrated
+                || baselineOffset != 0 || summing < 0 || summing > 1) return null;
+            return Math.Pow(2, bits) - 1;
+        }
+        public static double[] Reconstruct(int[] raw, int sampleIndex, double sample, out int divisor) {
+            if (sampleIndex < 0 || sampleIndex >= raw.Length || raw[sampleIndex] == 0
+                || Double.IsNaN(sample) || Double.IsInfinity(sample) || sample == 0)
+                throw new InvalidOperationException("A nonzero public double sample is required");
+            divisor = 0;
+            for (int shift = 0; shift < 32; shift++) {
+                int candidate = 1 << shift;
+                if ((double)raw[sampleIndex] / candidate == sample) { divisor = candidate; break; }
+            }
+            if (divisor == 0) throw new InvalidOperationException("Frame normalization is not an exact supported power of two");
+            var result = new double[raw.Length];
+            for (int i = 0; i < raw.Length; i++) result[i] = (double)raw[i] / divisor;
+            return result;
+        }
+        public static bool ExactlyEqual(double[] first, double[] second) {
+            if (first == null || second == null || first.Length != second.Length) return false;
+            for (int i = 0; i < first.Length; i++)
+                if (BitConverter.DoubleToInt64Bits(first[i]) != BitConverter.DoubleToInt64Bits(second[i])) return false;
+            return true;
+        }
         public static Array Own(Array source, int width, int height) {
             if (source == null || width <= 0 || height <= 0 || (long)width * height > 50000000
                 || source.Length != (long)width * height || source.Rank < 1 || source.Rank > 2
@@ -76,9 +124,11 @@ namespace BeamicPro.Bridge
         public static double[] Range(Array array) {
             double minimum = Double.PositiveInfinity, maximum = Double.NegativeInfinity;
             if (array is double[] doubles) {
-                foreach (double value in doubles) {
+                for (int i = 0; i < doubles.Length; i++) {
+                    double value = doubles[i];
                     if (Double.IsNaN(value) || Double.IsInfinity(value)) throw new InvalidOperationException("Nonfinite pixels");
-                    minimum = Math.Min(minimum, value); maximum = Math.Max(maximum, value);
+                    if (value < minimum) minimum = value;
+                    if (value > maximum) maximum = value;
                 }
             } else {
                 foreach (var item in array) {
@@ -88,6 +138,23 @@ namespace BeamicPro.Bridge
                 }
             }
             return new[] { minimum, maximum };
+        }
+        // Copy the owned primitive raster directly, retaining its exact dtype and bits.
+        // The handle and pin are held only for the duration of this bounded copy.
+        public static unsafe void Write(MemoryMappedViewAccessor target, long offset, Array pixels) {
+            Dtype(pixels.GetType().GetElementType());
+            long bytes = Buffer.ByteLength(pixels);
+            if (offset < 0 || offset > target.Capacity - bytes) throw new ArgumentOutOfRangeException(nameof(offset));
+            var pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+            byte* destination = null;
+            try {
+                target.SafeMemoryMappedViewHandle.AcquirePointer(ref destination);
+                Buffer.MemoryCopy(pinned.AddrOfPinnedObject().ToPointer(),
+                    destination + target.PointerOffset + offset, target.Capacity - offset, bytes);
+            } finally {
+                if (destination != null) target.SafeMemoryMappedViewHandle.ReleasePointer();
+                pinned.Free();
+            }
         }
         public static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
     }

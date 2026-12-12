@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Web.Script.Serialization;
 
@@ -17,6 +18,8 @@ namespace BeamicPro.Bridge
     {
         public string beamMicDirectory { get; set; } = @"C:\Program Files\Spiricon\BeamMic";
         public string instanceName { get; set; } = "BeamicPro";
+        public string sourceName { get; set; } = "";
+        public bool showVendorGui { get; set; } = false;
         public string framePath { get; set; } = "ResultsPriorityFrame";
         public string imagePath { get; set; } = "ResultsPriorityFrame.DoubleData";
         public string widthPath { get; set; } = "ResultsPriorityFrame.Width";
@@ -42,6 +45,19 @@ namespace BeamicPro.Bridge
         public double frameExposureToUs { get; set; } = 0;
         public double pixelPitchUm { get; set; } = 0;
         public string processingDescription { get; set; } = "unverified";
+        // Optional, installed-version-specific optimization; never enables metrology.
+        public bool losslessFrameData { get; set; } = false;
+        public string losslessAssemblyVersion { get; set; } = "";
+        public string losslessAutomationSha256 { get; set; } = "";
+        public int losslessValidationFrames { get; set; } = 5;
+        public string binningSetupPath { get; set; } = "";
+        public string fullFrameSetupPath { get; set; } = "";
+        public string formatSourcePrefix { get; set; } = "";
+        public string formatStateDirectory { get; set; } = "";
+        public int fullFrameWidth { get; set; } = 2048;
+        public int fullFrameHeight { get; set; } = 1536;
+        public int verifiedBinning { get; set; } = 1;
+        public bool binningPresetVerified { get; set; } = false;
     }
 
     internal sealed class Bridge : IDisposable
@@ -68,6 +84,7 @@ namespace BeamicPro.Bridge
         private long controlGeneration, acceptedSnapshots, rateSkipped, gateSkipped, snapshotErrors, nextAcceptTicks;
         private string pendingError;
         private double? settingExposureUs;
+        private double? previewMaximumSettingUs;
         private string settingReadUtc;
         private double lastCallbackMs, lastCopyMs, lastPublishMs;
         private string verifiedVersion;
@@ -86,6 +103,12 @@ namespace BeamicPro.Bridge
         private Dictionary<string, object> capabilities;
         private string originalSource;
         private bool numericReported;
+        private bool losslessDisabled;
+        private int losslessCompared;
+        private string losslessFailure;
+        private string automationSha256, losslessContext;
+        private double rawGetMs, reconstructMs, scalarCheckMs, referenceCheckMs;
+        private CameraFormats formats;
 
         public Bridge(DeviceProfile profile, TextWriter output) { this.profile = profile; this.output = output; }
 
@@ -123,6 +146,7 @@ namespace BeamicPro.Bridge
             get {
                 try {
                     return profile.verifiedForAssemblyVersion == verifiedVersion && !String.IsNullOrEmpty(verifiedVersion)
+                        && profile.verifiedBinning == (formats?.Factor ?? 1)
                         && !String.IsNullOrEmpty(profile.verifiedForSource)
                         && profile.verifiedForSource == Convert.ToString(PathValue("DataSource.DataSource"), CultureInfo.InvariantCulture)
                         && profile.verifiedBitsPerPixel > 0
@@ -157,9 +181,16 @@ namespace BeamicPro.Bridge
             foreach (var name in new[] { "Spiricon.Automation.dll", "Spiricon.BeamMic.Automation.dll" })
                 assemblies.Add(Assembly.LoadFrom(System.IO.Path.Combine(directory, name)));
             verifiedVersion = assemblies[1].GetName().Version.ToString();
+            using (var hasher = SHA256.Create())
+            using (var file = File.OpenRead(System.IO.Path.Combine(directory, "Spiricon.Automation.dll")))
+                automationSha256 = BitConverter.ToString(hasher.ComputeHash(file)).Replace("-", "");
             var type = assemblies.SelectMany(a => a.GetTypes()).FirstOrDefault(t => t.Name == "AutomatedBeamMic");
             if (type == null) throw new TypeLoadException("AutomatedBeamMic is not exposed by these assemblies");
-            app = Activator.CreateInstance(type, profile.instanceName, true);
+            var startup = Stopwatch.StartNew();
+            app = Activator.CreateInstance(type, profile.instanceName, profile.showVendorGui);
+            double instanceStartupMs = startup.Elapsed.TotalMilliseconds;
+            SelectConfiguredSource();
+            formats = new CameraFormats(app, profile);
             // Before event subscription, establish a stable state for discovery.
             Invoke(PathValue("DataSource"), "Stop");
             var eventType = assemblies.SelectMany(a => a.GetTypes()).FirstOrDefault(t => t.Name == "AutomationFrameEvents");
@@ -173,12 +204,15 @@ namespace BeamicPro.Bridge
             var report = new Dictionary<string, object> {
                 ["simulated"] = false, ["assembly_version"] = verifiedVersion,
                 ["source"] = SafeValue("DataSource.DataSource"), ["frame_path"] = profile.framePath,
+                ["available_sources"] = AvailableSources(),
                 ["profile_verified"] = Verified, ["processing"] = profile.processingDescription,
                 ["saturation_verified"] = Verified && profile.saturationVerified && profile.fullScale > 0,
                 ["exposure_verified"] = Verified && profile.frameExposureVerified && profile.frameExposureToUs > 0,
                 ["numeric_images"] = false, ["frame_ids"] = false, ["ready"] = false,
                 ["members"] = DiscoverMembers(), ["diagnostics"] = Diagnostics(),
                 ["preview_only"] = true,
+                ["instance_startup_ms"] = instanceStartupMs, ["vendor_gui"] = profile.showVendorGui,
+                ["camera_format"] = formats.Report(),
                 ["note"] = "Snapshots are owned within callbacks. Software sequences are not hardware frame IDs; live provenance, callback and exposure contracts still require verification."
             };
             try
@@ -190,6 +224,7 @@ namespace BeamicPro.Bridge
                 originalExposure = Number(Egb("Get"));
                 settingExposureUs = originalExposure * unitToUs;
                 settingReadUtc = DateTime.UtcNow.ToString("o");
+                report["current_exposure_setting_us"] = settingExposureUs;
                 var egbType = PathValue("EGB").GetType();
                 exposureControl = egbType.GetMethods().Concat(egbType.GetInterfaces().SelectMany(i => i.GetMethods()))
                     .Any(m => m.Name == "Set" && m.GetParameters().Length == 2);
@@ -198,6 +233,7 @@ namespace BeamicPro.Bridge
             }
             catch (Exception error) { report["exposure_error"] = error.GetBaseException().Message; }
             report["exposure_control"] = exposureControl;
+            report["vendor_auto_x_enabled"] = canRestoreAutoX ? (object)previousAutoX : null;
             report["exposure_owned"] = manualExposureOwned;
             capabilities = report;
             Emit(new { type = "capabilities", report });
@@ -207,6 +243,26 @@ namespace BeamicPro.Bridge
         }
 
         private object SafeValue(string path) { try { return Convert.ToString(PathValue(path), CultureInfo.InvariantCulture); } catch { return null; } }
+        private string[] AvailableSources() {
+            try { return (string[])PathValue("DataSource.DataSourceList") ?? new string[0]; }
+            catch { return new string[0]; }
+        }
+        private void SelectConfiguredSource() {
+            if (String.IsNullOrWhiteSpace(profile.sourceName)) return;
+            string current = Convert.ToString(PathValue("DataSource.DataSource"), CultureInfo.InvariantCulture);
+            if (current == profile.sourceName) return;
+            if (!String.IsNullOrEmpty(current))
+                throw new InvalidOperationException("Selected camera differs from configured source; refusing to switch cameras");
+            if (!AvailableSources().Contains(profile.sourceName, StringComparer.Ordinal))
+                throw new InvalidOperationException("Configured camera is unavailable: " + profile.sourceName);
+            object source = PathValue("DataSource");
+            var type = source.GetType();
+            var property = type.GetProperty("DataSource") ?? type.GetInterfaces().Select(i => i.GetProperty("DataSource")).FirstOrDefault(p => p != null);
+            if (property == null || !property.CanWrite) throw new InvalidOperationException("Camera selection is unavailable");
+            property.SetValue(source, profile.sourceName, null);
+            if (!Equals(profile.sourceName, PathValue("DataSource.DataSource")))
+                throw new InvalidOperationException("Camera selection readback differs from configured source");
+        }
         private Dictionary<string, string[]> DiscoverMembers()
         {
             var result = new Dictionary<string, string[]>();
@@ -236,6 +292,10 @@ namespace BeamicPro.Bridge
                 accepted_snapshots = acceptedSnapshots, rate_skipped = rateSkipped, gate_skipped = gateSkipped,
                 replaced_pending = mailbox.Replaced, snapshot_errors = snapshotErrors,
                 callback_ms = lastCallbackMs, copy_ms = lastCopyMs, publish_ms = lastPublishMs,
+                lossless_frame_data = new { enabled = profile.losslessFrameData && !losslessDisabled,
+                    full_frame_comparisons = losslessCompared, failure = losslessFailure,
+                    automation_sha256 = automationSha256,
+                    assurance = "bit-exact comparison to public DoubleData; not metrology verification" },
                 control_generation = controlGeneration,
                 probe_scope = "Frame getter diagnostics are collected with the data source stopped; a running source is resumed afterward",
                 frame_samples = frameSamples.ToArray(), images_saved = false,
@@ -251,43 +311,111 @@ namespace BeamicPro.Bridge
             return path.StartsWith(prefix, StringComparison.Ordinal) ? VendorAccess.Value(frame, path.Substring(prefix.Length)) : PathValue(path);
         }
 
+        private Array ReadPixels(object frame, Func<string, object> readFrame, int width, int height, string sourceName, out bool owned) {
+            owned = false;
+            if (!profile.losslessFrameData || losslessDisabled || profile.imagePath != profile.framePath + ".DoubleData"
+                || profile.losslessAssemblyVersion != verifiedVersion || String.IsNullOrEmpty(profile.losslessAutomationSha256)
+                || !String.Equals(profile.losslessAutomationSha256, automationSha256, StringComparison.OrdinalIgnoreCase))
+                return readFrame(profile.imagePath) as Array;
+            try {
+                long started = Stopwatch.GetTimestamp();
+                string context = sourceName + "|" + width + "x" + height + "|" + Interlocked.Read(ref controlGeneration);
+                if (context != losslessContext) { losslessContext = context; losslessCompared = 0; }
+                // Public SDK methods only. Copy the exact integer buffer within the callback.
+                var source = readFrame(profile.framePath + ".FrameData") as int[];
+                var raw = (int[])NativeRaster.Own(source, width, height);
+                long rawReady = Stopwatch.GetTimestamp();
+                rawGetMs = NativeRaster.Ms(rawReady - started);
+                int index = Array.FindIndex(raw, value => value != 0);
+                if (index < 0) return readFrame(profile.imagePath) as Array;
+                Func<int, double> sample = i => Number(Invoke(frame, "SingleDoubleData", (uint)(i % width), (uint)(i / width)));
+                var reconstructed = NativeRaster.Reconstruct(raw, index, sample(index), out var divisor);
+                long reconstructedAt = Stopwatch.GetTimestamp();
+                reconstructMs = NativeRaster.Ms(reconstructedAt - rawReady);
+                foreach (int i in new[] { raw.Length / 2, raw.Length - 1 })
+                    if (BitConverter.DoubleToInt64Bits(reconstructed[i]) != BitConverter.DoubleToInt64Bits(sample(i)))
+                        throw new InvalidOperationException("Public frame samples changed or normalization differs");
+                long checkedAt = Stopwatch.GetTimestamp();
+                scalarCheckMs = NativeRaster.Ms(checkedAt - reconstructedAt);
+                if (losslessCompared < Math.Max(5, profile.losslessValidationFrames)) {
+                    var reference = readFrame(profile.imagePath) as double[];
+                    if (!NativeRaster.ExactlyEqual(reconstructed, reference))
+                        throw new InvalidOperationException("Reconstruction differs from DoubleData; full-array comparison failed");
+                    losslessCompared++;
+                }
+                referenceCheckMs = NativeRaster.Ms(Stopwatch.GetTimestamp() - checkedAt);
+                owned = true;
+                return reconstructed;
+            } catch (Exception error) {
+                losslessDisabled = true;
+                losslessFailure = error.GetBaseException().Message;
+                // Never turn an optimization failure into missing or lower-precision data.
+                return readFrame(profile.imagePath) as Array;
+            }
+        }
+
         private void FrameReady()
         {
             long eventId = Interlocked.Increment(ref frameEventCount);
             if (stopped || paused || !gate.TryEnter()) { Interlocked.Increment(ref gateSkipped); return; }
             long started = Stopwatch.GetTimestamp();
             try {
-                if (started < Interlocked.Read(ref nextAcceptTicks)) { Interlocked.Increment(ref rateSkipped); return; }
-                Interlocked.Exchange(ref nextAcceptTicks, started + (long)(Stopwatch.Frequency / fps));
+                long due = Interlocked.Read(ref nextAcceptTicks);
+                if (started < due) { Interlocked.Increment(ref rateSkipped); return; }
+                long period = (long)(Stopwatch.Frequency / fps);
+                // Keep an accumulated deadline. Resetting from every event rounds a
+                // 20 FPS request down to 18.6 FPS on a 55.8 Hz camera.
+                Interlocked.Exchange(ref nextAcceptTicks, due == 0 ? started + period :
+                    Math.Max(due + period, started + Math.Min(period, Stopwatch.Frequency / 1000)));
                 long generation = Interlocked.Read(ref controlGeneration);
                 // Read all frame fields from one captured object, before returning to the vendor.
                 object frame = PathValue(profile.framePath);
-                int width = Convert.ToInt32(FrameValue(frame, profile.widthPath));
-                int height = Convert.ToInt32(FrameValue(frame, profile.heightPath));
-                Array vendorPixels = FrameValue(frame, profile.imagePath) as Array;
+                long frameObtained = Stopwatch.GetTimestamp();
+                var values = new Dictionary<string, object>();
+                Func<string, object> readFrame = path => {
+                    if (!values.TryGetValue(path, out var value)) values[path] = value = FrameValue(frame, path);
+                    return value;
+                };
+                int width = Convert.ToInt32(readFrame(profile.widthPath));
+                int height = Convert.ToInt32(readFrame(profile.heightPath));
+                long dimensionsObtained = Stopwatch.GetTimestamp();
+                string source = Convert.ToString(PathValue("DataSource.DataSource"), CultureInfo.InvariantCulture);
+                if (formats != null && !formats.AcceptDimensions(width, height)) return;
+                bool alreadyOwned;
+                Array vendorPixels = ReadPixels(frame, readFrame, width, height, source, out alreadyOwned);
                 long copyStarted = Stopwatch.GetTimestamp();
-                Array owned = NativeRaster.Own(vendorPixels, width, height);
+                Array owned = alreadyOwned ? vendorPixels : NativeRaster.Own(vendorPixels, width, height);
                 double copyMs = NativeRaster.Ms(Stopwatch.GetTimestamp() - copyStarted);
                 string marker = null;
-                try { marker = VendorAccess.Token(FrameValue(frame, profile.idPath)); } catch { }
+                try { marker = VendorAccess.Token(readFrame(profile.idPath)); } catch { }
                 if (marker != null && marker == lastVendorId) Interlocked.Increment(ref duplicateFrames);
                 lastVendorId = marker; // Diagnostic only. Identical pixels/keys do not suppress events.
-                string source = Convert.ToString(PathValue("DataSource.DataSource"), CultureInfo.InvariantCulture);
                 string status = Convert.ToString(PathValue("DataSource.Status"), CultureInfo.InvariantCulture);
                 bool complete = true;
-                var coordinates = new List<string> { "source=" + source, "image=" + profile.imagePath, "width=" + width, "height=" + height };
+                var coordinates = new List<string> { "source=" + source, "image=" + profile.imagePath, "width=" + width, "height=" + height,
+                    "binning=" + (formats?.Factor ?? 1) };
                 foreach (string path in profile.coordinatePaths ?? new string[0]) {
-                    try { coordinates.Add(path + "=" + Convert.ToString(FrameValue(frame, path), CultureInfo.InvariantCulture)); }
+                    try { coordinates.Add(path + "=" + Convert.ToString(readFrame(path), CultureInfo.InvariantCulture)); }
                     catch { complete = false; coordinates.Add(path + "=?"); }
                 }
                 double? exposure = null;
                 if (!String.IsNullOrWhiteSpace(profile.frameExposurePath) && profile.frameExposureToUs > 0) {
                     try {
-                        double value = Number(FrameValue(frame, profile.frameExposurePath)) * profile.frameExposureToUs;
+                        double value = Number(readFrame(profile.frameExposurePath)) * profile.frameExposureToUs;
                         if (Finite(value) && value > 0) exposure = value;
                     } catch { }
                 }
                 bool verified = Verified;
+                double? previewCeiling = null;
+                int? originalBits = null;
+                try {
+                    originalBits = Convert.ToInt32(readFrame(profile.bitsPerPixelPath));
+                    previewCeiling = NativeRaster.PreviewCeiling(originalBits.Value,
+                        Convert.ToBoolean(readFrame(profile.framePath + ".IsBaselineCalibrated")),
+                        Convert.ToBoolean(readFrame(profile.framePath + ".IsFrameCalibrated")),
+                        Number(readFrame(profile.framePath + ".BaseLineOffset")),
+                        Convert.ToInt32(PathValue("Processor.Summing")));
+                } catch { } // Unknown scale stops preview auto-exposure, not numeric preview.
                 bool quantitative = verified && complete && String.Equals(status, "RUNNING", StringComparison.OrdinalIgnoreCase)
                     && exposure.HasValue && profile.frameExposureVerified && profile.saturationVerified
                     && Finite(profile.fullScale) && profile.fullScale > 0;
@@ -305,9 +433,27 @@ namespace BeamicPro.Bridge
                         ["frame_identity_verified"] = quantitative, ["software_sequence_is_hardware_id"] = false,
                         ["provenance"] = quantitative ? "verified_live_callback" : "unverified_vendor_callback",
                         ["callback_ms"] = callbackMs, ["copy_ms"] = copyMs,
+                        ["sdk_frame_ms"] = NativeRaster.Ms(frameObtained - started),
+                        ["sdk_dimensions_ms"] = NativeRaster.Ms(dimensionsObtained - frameObtained),
+                        ["sdk_array_ms"] = NativeRaster.Ms(copyStarted - dimensionsObtained),
+                        ["sdk_metadata_ms"] = callbackMs - NativeRaster.Ms(copyStarted - started) - copyMs,
+                        ["raster_path"] = alreadyOwned ? "public_FrameData_exact_double_reconstruction" : "DoubleData",
+                        ["lossless_full_frame_comparisons"] = losslessCompared,
+                        ["lossless_fallback_reason"] = losslessFailure,
+                        ["raw_get_copy_ms"] = rawGetMs, ["reconstruct_ms"] = reconstructMs,
+                        ["scalar_check_ms"] = scalarCheckMs, ["reference_check_ms"] = referenceCheckMs,
+                        ["callback_started_utc"] = DateTime.UtcNow.AddMilliseconds(-callbackMs).ToString("o"),
+                        ["callback_started_unix_ms"] = (DateTime.UtcNow.AddMilliseconds(-callbackMs) - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds,
+                        ["callback_started_ticks"] = started, ["callback_clock_frequency"] = Stopwatch.Frequency,
                         ["exposure_setting_us"] = settingExposureUs, ["exposure_setting_read_utc"] = settingReadUtc,
                         ["exposure_setting_source"] = "last_control_query; not frame-associated exposure",
-                        ["preview_only"] = !quantitative, ["simulated"] = false
+                        ["original_bits_per_pixel"] = originalBits,
+                        ["preview_nominal_ceiling"] = previewCeiling,
+                        ["preview_ceiling_verified"] = false,
+                        ["preview_ceiling_basis"] = "2^OriginalBpp-1 for uncalibrated, zero-offset, unsummed raster; nominal preview reference only",
+                        ["preview_only"] = !quantitative, ["simulated"] = false,
+                        ["binning"] = formats?.Factor ?? 1, ["acquisition_format"] = formats?.Mode ?? "unchanged",
+                        ["camera_format"] = formats?.Report()
                     }
                 };
                 if (generation != Interlocked.Read(ref controlGeneration) || stopped || paused) return;
@@ -331,19 +477,23 @@ namespace BeamicPro.Bridge
                 try {
                     long started = Stopwatch.GetTimestamp();
                     double[] range = NativeRaster.Range(snapshot.Pixels);
-                    byte[] bytes = new byte[Buffer.ByteLength(snapshot.Pixels)];
-                    Buffer.BlockCopy(snapshot.Pixels, 0, bytes, 0, bytes.Length);
-                    if (map == null || bytes.Length > capacity) Allocate(bytes.Length);
+                    long rangeFinished = Stopwatch.GetTimestamp();
+                    int bytes = Buffer.ByteLength(snapshot.Pixels);
+                    if (map == null || bytes > capacity) Allocate(bytes);
                     slot = (slot + 1) % 3;
                     long offset = slot * slotSpan;
                     sequence += 2;
                     view.Write(offset, sequence - 1);
                     Thread.MemoryBarrier();
-                    view.WriteArray(offset + 8, bytes, 0, bytes.Length);
+                    NativeRaster.Write(view, offset + 8, snapshot.Pixels);
                     Thread.MemoryBarrier();
                     view.Write(offset, sequence);
                     snapshot.Metadata["wire_dtype"] = NativeRaster.Dtype(snapshot.Pixels.GetType().GetElementType());
                     snapshot.Metadata["publish_ms"] = NativeRaster.Ms(Stopwatch.GetTimestamp() - started);
+                    snapshot.Metadata["range_ms"] = NativeRaster.Ms(rangeFinished - started);
+                    snapshot.Metadata["shared_memory_write_ms"] = NativeRaster.Ms(Stopwatch.GetTimestamp() - rangeFinished);
+                    snapshot.Metadata["pixel_minimum"] = range[0];
+                    snapshot.Metadata["pixel_maximum"] = range[1];
                     var descriptor = new Dictionary<string, object> {
                         ["map_name"] = mapName, ["map_size"] = 3L * slotSpan,
                         ["offset"] = offset, ["sequence"] = sequence, ["shape"] = new[] { snapshot.Height, snapshot.Width },
@@ -354,7 +504,7 @@ namespace BeamicPro.Bridge
                             ["exposure_us"] = snapshot.Quantitative ? (object)snapshot.ExposureUs.Value : null,
                             ["exposure_epoch"] = snapshot.ExposureEpoch, ["coordinate_key"] = snapshot.Coordinate,
                             ["full_scale"] = snapshot.Quantitative ? (object)profile.fullScale : null,
-                            ["pixel_pitch_um"] = snapshot.Quantitative && profile.pixelPitchUm > 0 ? (object)profile.pixelPitchUm : null,
+                            ["pixel_pitch_um"] = snapshot.Quantitative && profile.pixelPitchUm > 0 ? (object)(profile.pixelPitchUm * (formats?.Factor ?? 1)) : null,
                             ["timestamp_source"] = "host_transport_receive_only",
                             ["exposure_verified"] = snapshot.Quantitative, ["saturation_verified"] = snapshot.Quantitative,
                             ["metadata"] = snapshot.Metadata
@@ -381,6 +531,7 @@ namespace BeamicPro.Bridge
                         capabilities["frame_ids"] = snapshot.Quantitative;
                         capabilities["hardware_frame_ids"] = false;
                         capabilities["ready"] = snapshot.Quantitative && manualExposureOwned;
+                        if (snapshot.Metadata["camera_format"] != null) capabilities["camera_format"] = snapshot.Metadata["camera_format"];
                         if (changed) changedCapabilities = new Dictionary<string, object>(capabilities);
                     }
                     // No SDK access in this worker. Metadata belongs to the completed callback.
@@ -408,6 +559,7 @@ namespace BeamicPro.Bridge
         {
             string method = Convert.ToString(command["method"]);
             if (method == "set_rate") return CommandCore(command);
+            if (method == "clock") return new { ticks = Stopwatch.GetTimestamp(), frequency = Stopwatch.Frequency, high_resolution = Stopwatch.IsHighResolution };
             lock (sdkLock) {
                 bool wasPaused = paused;
                 paused = true;
@@ -424,7 +576,7 @@ namespace BeamicPro.Bridge
                         result = CommandCore(command);
                         if (ReferenceEquals(result, capabilities)) result = new Dictionary<string, object>(capabilities);
                     }
-                    if (method == "probe" && resume) Invoke(PathValue("DataSource"), "Start");
+                    if ((method == "probe" || method == "set_format") && resume) Invoke(PathValue("DataSource"), "Start");
                     if (method != "start" && method != "stop" && method != "shutdown") paused = wasPaused;
                     return result;
                 } catch {
@@ -450,6 +602,21 @@ namespace BeamicPro.Bridge
             if (method == "shutdown") { stopped = true; newFrame.Set(); return new { stopped = true }; }
             lock (sdkLock)
             {
+                if (method == "set_format") {
+                    if (formats == null) throw new InvalidOperationException("Camera formats are unavailable");
+                    object state = formats.Apply(Convert.ToString(command["format"]));
+                    epoch++;
+                    losslessCompared = 0; losslessContext = null;
+                    capabilities["camera_format"] = state;
+                    capabilities["ready"] = false;
+                    capabilities["preview_only"] = true;
+                    capabilities["profile_verified"] = false;
+                    capabilities["exposure_verified"] = false;
+                    capabilities["saturation_verified"] = false;
+                    Emit(new { type = "capabilities", report = capabilities });
+                    return state;
+                }
+                if (method == "format_status") return formats?.Report();
                 if (method == "probe") {
                     try {
                         unitToUs = UnitMultiplier(Convert.ToString(Egb("Units"), CultureInfo.InvariantCulture));
@@ -466,8 +633,10 @@ namespace BeamicPro.Bridge
                             .Any(m => m.Name == "Set" && m.GetParameters().Length == 2);
                     } catch (Exception error) { exposureControl = false; capabilities["exposure_error"] = error.GetBaseException().Message; }
                     capabilities["exposure_control"] = exposureControl;
+                    capabilities["vendor_auto_x_enabled"] = canRestoreAutoX ? (object)Convert.ToBoolean(PathValue("Calibration.AutoXIsEnabled")) : null;
                     capabilities["exposure_owned"] = manualExposureOwned;
                     capabilities["source"] = SafeValue("DataSource.DataSource");
+                    capabilities["available_sources"] = AvailableSources();
                     capabilities["profile_verified"] = Verified;
                     bool quantitative = numericReported && !(bool)capabilities["preview_only"] && Verified;
                     capabilities["frame_ids"] = quantitative && profile.frameIdentityVerified;
@@ -499,6 +668,68 @@ namespace BeamicPro.Bridge
                     capabilities["exposure_owned"] = true;
                     Emit(new { type = "capabilities", report = capabilities });
                     return new { exposure_owned = true };
+                }
+                if (method == "set_preview_exposure") {
+                    // Explicit setting adjustment for an unverified preview. This never
+                    // claims frame-associated exposure or enables quantitative recording.
+                    if (!command.ContainsKey("purpose") || Convert.ToString(command["purpose"]) != "preview")
+                        throw new InvalidOperationException("Preview exposure requires an explicit preview purpose");
+                    if (!exposureControl || !canRestoreAutoX || !Finite(unitToUs) || unitToUs <= 0)
+                        throw new InvalidOperationException("Exposure setting interface or units are unavailable");
+                    double minimum = Number(Egb("RangeMin")) * unitToUs;
+                    double maximum = Number(Egb("RangeMax")) * unitToUs;
+                    double requested = Number(command["exposure_us"]);
+                    if (requested == 0) requested = minimum;
+                    if (!Finite(requested) || minimum <= 0 || maximum < minimum || requested < minimum || requested > maximum)
+                        throw new ArgumentOutOfRangeException("exposure_us");
+                    if (!manualExposureOwned) {
+                        originalExposure = Number(Egb("Get"));
+                        originalSource = SafeValue("DataSource.DataSource") as string;
+                        previousAutoX = Convert.ToBoolean(PathValue("Calibration.AutoXIsEnabled"));
+                    }
+                    if (String.IsNullOrEmpty(originalSource)) throw new InvalidOperationException("No selected camera");
+                    if (!Equals(originalSource, SafeValue("DataSource.DataSource"))) throw new InvalidOperationException("Camera changed; reconnect before changing exposure");
+                    manualExposureOwned = true; // Also ensures restoration if Set fails.
+                    if (Convert.ToBoolean(PathValue("Calibration.AutoXIsEnabled"))) Invoke(PathValue("Calibration"), "DisableAutoX");
+                    bool autoXEnabled = Convert.ToBoolean(PathValue("Calibration.AutoXIsEnabled"));
+                    if (autoXEnabled) throw new InvalidOperationException("AutoX remains enabled; refusing manual preview exposure");
+                    capabilities["vendor_auto_x_enabled"] = autoXEnabled;
+                    double roundingTolerance = NativeRaster.PreviewExposureTolerance(requested, minimum,
+                        Math.Max(Number(Egb("Increment")) * unitToUs, .000001));
+                    double appliedRequest = requested;
+                    int boundaryRetries = 0;
+                    bool correctedUpperBoundary = false;
+                    while (true) {
+                        Egb("Set", appliedRequest / unitToUs);
+                        settingExposureUs = Number(Egb("Get")) * unitToUs;
+                        settingReadUtc = DateTime.UtcNow.ToString("o");
+                        if (settingExposureUs.HasValue && Finite(settingExposureUs.Value)
+                            && settingExposureUs.Value >= minimum && settingExposureUs.Value <= maximum) break;
+                        double actual = settingExposureUs ?? Double.NaN;
+                        var retry = NativeRaster.PreviewExposureInwardRetry(appliedRequest, actual, minimum, maximum, roundingTolerance);
+                        if (boundaryRetries >= 2 || !retry.HasValue)
+                            throw new InvalidOperationException("Exposure readback is invalid: requested_us=" + requested.ToString("R", CultureInfo.InvariantCulture)
+                                + " actual_us=" + actual.ToString("R", CultureInfo.InvariantCulture)
+                                + " range_us=[" + minimum.ToString("R", CultureInfo.InvariantCulture) + "," + maximum.ToString("R", CultureInfo.InvariantCulture) + "]");
+                        correctedUpperBoundary |= actual > maximum;
+                        appliedRequest = retry.Value;
+                        boundaryRetries++;
+                    }
+                    if (Math.Abs(settingExposureUs.Value - requested) > roundingTolerance)
+                        throw new InvalidOperationException("Exposure readback differs from the requested setting");
+                    if (correctedUpperBoundary) {
+                        previewMaximumSettingUs = Math.Min(previewMaximumSettingUs ?? maximum, settingExposureUs.Value);
+                        capabilities["preview_maximum_setting_us"] = previewMaximumSettingUs;
+                    }
+                    epoch++;
+                    capabilities["current_exposure_setting_us"] = settingExposureUs;
+                    capabilities["preview_exposure_owned"] = true;
+                    capabilities["exposure_setting_note"] = "Explicit preview setting; frame association and saturation remain unverified";
+                    Emit(new { type = "capabilities", report = capabilities });
+                    return new { requested_us = requested, exposure_setting_us = settingExposureUs, preview_only = true,
+                        frame_exposure_verified = false, exposure_epoch = epoch, control_generation = controlGeneration,
+                        readback_tolerance_us = roundingTolerance, applied_request_us = appliedRequest,
+                        boundary_retry_count = boundaryRetries, effective_maximum_us = previewMaximumSettingUs };
                 }
                 if (method == "start") {
                     if (Verified && profile.frameExposureVerified && profile.saturationVerified && exposureControl) {
@@ -560,9 +791,23 @@ namespace BeamicPro.Bridge
                 if (app != null) {
                     try { Invoke(PathValue("DataSource"), "Stop"); } catch { }
                     try {
+                        object formatRestore = null;
+                        if (formats != null) {
+                            try { formatRestore = formats.Restore(); Emit(new { type = "format_restore", report = formatRestore }); }
+                            catch (Exception error) { Emit(new { type = "format_restore", report = new { restored = false, error = error.GetBaseException().Message } }); }
+                        }
                         if (manualExposureOwned && Equals(originalSource, SafeValue("DataSource.DataSource"))) Egb("Set", originalExposure);
                         if (canRestoreAutoX && Equals(originalSource, SafeValue("DataSource.DataSource")) && Convert.ToBoolean(PathValue("Calibration.AutoXIsEnabled")) != previousAutoX)
-                            Invoke(PathValue("Calibration"), "AutoX");
+                            Invoke(PathValue("Calibration"), previousAutoX ? "EnableAutoX" : "DisableAutoX");
+                        bool sourceMatch = Equals(originalSource, SafeValue("DataSource.DataSource"));
+                        double exposureAfter = Number(Egb("Get"));
+                        bool autoAfter = Convert.ToBoolean(PathValue("Calibration.AutoXIsEnabled"));
+                        bool manualRestored = !manualExposureOwned || (sourceMatch && autoAfter == previousAutoX
+                            && Math.Abs(exposureAfter - originalExposure) <= Math.Max(1e-6, Math.Abs(originalExposure) * .005));
+                        bool formatRestored = formats == null || (formatRestore != null && Convert.ToBoolean(VendorAccess.Value(formatRestore, "restored")));
+                        Emit(new { type = "settings_restore", report = new { restored = manualRestored && formatRestored,
+                            source = SafeValue("DataSource.DataSource"), auto_x = autoAfter, exposure_native = exposureAfter,
+                            manual_exposure_restored = manualRestored, format_restored = formatRestored } });
                     } catch (Exception error) { Console.Error.WriteLine("Restore settings: " + error.GetBaseException().Message); }
                     // This bridge owns the named BeamMic instance it created.
                     try { Invoke(PathValue("Instance"), "Shutdown"); } catch { }

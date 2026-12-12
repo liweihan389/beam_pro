@@ -111,8 +111,6 @@ class DiagnosticRecorder:
                 self.status["state"] = "failed"
                 self.status["reason"] = str(error)
         finally:
-            with self.lock:
-                self.active = False
             try:
                 self._manifest()
             except OSError:
@@ -123,6 +121,10 @@ class DiagnosticRecorder:
                     self.items.get_nowait()
                 except queue.Empty:
                     break
+            # Consumers may read the manifest as soon as active becomes false.
+            # Publish completion only after the final manifest is on disk.
+            with self.lock:
+                self.active = False
             self._notify()
 
     def stop(self, wait=False):

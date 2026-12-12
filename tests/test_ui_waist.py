@@ -41,6 +41,7 @@ def test_real_worker_waist_form_five_points_and_supplement(application, tmp_path
         assert abs(state['axes'][1]['diameter_um']-140) < 2
         assert window.waist_panel.plot.isVisible()
         assert window.waist_panel.table.rowCount() == 5
+        window.algorithm_input.setCurrentIndex(1)  # Explicit geometric contour alternative.
         window.boundary_input.setValue(25)
         wait(application, window, lambda: window.last_fit is not None and window.last_fit.boundary_fraction == .25)
         assert window.plugin_states['waist']['data']['count'] == 5

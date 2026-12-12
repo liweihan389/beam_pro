@@ -8,19 +8,23 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import argparse
 import hashlib
 import json
+import math
 import sys
 import threading
 import time
 import zipfile
 from collections import deque
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 from beamic_sdk.alignment import Geometry
-from PySide6.QtCore import QObject, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractItemView,
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -29,6 +33,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -37,14 +42,18 @@ from PySide6.QtWidgets import (
     QSplitter,
     QSpinBox,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from .bridge_client import BridgeClient
+from .camera_settings import CameraSettings
 from .diagnostics import DiagnosticRecorder
 from .exposure import ExposureController
+from .manual_exposure import adjust_manual_exposure, format_exposure
 from .fitting import FitSettings, fit_beam
+from .beam_locator import SpotLocalizer
 from .measurement import Capture
 from .plugin_panel import PluginPanel
 from .plugin_runtime import PluginProcess
@@ -71,7 +80,7 @@ class Signals(QObject):
 
 
 class Window(QMainWindow):
-    def __init__(self, data_dir=None, demo=False):
+    def __init__(self, data_dir=None, demo=False, localization_interval=0.0):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle("beamic pro · 光学实验助手")
@@ -79,7 +88,14 @@ class Window(QMainWindow):
         self.assets = assets_root()
         self.development = not getattr(sys, "frozen", False) and not os.environ.get("BEAMIC_PRO_BUNDLED")
         root = Path(data_dir) if data_dir else Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+        os.environ.setdefault('MPLCONFIGDIR', str(root / 'cache' / 'matplotlib'))
         self.settings_path = root / "spot-settings.json"
+        self.camera_settings_path = root / "camera-settings.json"
+        self.camera_settings = CameraSettings.load(self.camera_settings_path)
+        self.format_switching = False
+        self.applied_camera_format = None
+        self.format_supported = None
+        self.camera_format_times_ms = deque(maxlen=50)
         try:
             self.fit_settings = FitSettings(**json.loads(self.settings_path.read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError):
@@ -105,13 +121,15 @@ class Window(QMainWindow):
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.recorder = DiagnosticRecorder(lambda state: self.signals.operation.emit({"kind": "diagnostic_status", "state": state}))
         self.analyzer_stop = threading.Event()
+        self.localization_diagnostics = deque(maxlen=200)
         self.analyzer = threading.Thread(target=self.analyze, daemon=True)
         self.analyzer.start()
         self.exposure = ExposureController()
+        self.exposure_times_ms = deque(maxlen=200)
         self.rate = AdaptiveRate()
         self.received_rate, self.fit_rate, self.display_rate = RateMeter(), RateMeter(), RateMeter()
-        self.processed_rate = RateMeter()
         self.latencies = deque(maxlen=200)
+        self.callback_display_latencies = deque(maxlen=200)
         self.last_frame = self.last_fit = None
         self.last_frame_ns = 0
         self.last_fit_ns = 0
@@ -119,11 +137,20 @@ class Window(QMainWindow):
         self.last_good_fit_ns = 0
         self.last_stable_fit_ns = 0
         self.fit_times_ms = deque(maxlen=200)
+        self.localization_interval_s = max(0., float(localization_interval))
+        self.processed_rate = RateMeter(max(10., 3 * self.localization_interval_s))
+        self.last_analysis_started = -float('inf')
+        self.analysis_starts = deque(maxlen=200)
         self.last_control_generation = 0
         self.coordinate_key = None
         self.capture = None
         self.capture_owner = None
         self.pending_exposure = False
+        self.manual_exposure_history = deque(maxlen=100)
+        self.last_control_error = None
+        self.camera_phase = "disconnected"
+        self.control_history = deque(maxlen=50)
+        self.restarting = False
         self.publisher = SharedPublisher()
         self.plugins = {}
         self.interactive = None
@@ -135,8 +162,10 @@ class Window(QMainWindow):
         self.installing = False
         self.closing = False
         self.build_ui()
+        QApplication.instance().installEventFilter(self)
         self.reload_plugins()
         self.tick_timer = QTimer(self)
+        self.tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.tick_timer.timeout.connect(self.tick)
         self.tick_timer.start(10)
         self.last_render = 0
@@ -163,7 +192,7 @@ class Window(QMainWindow):
         real_button.clicked.connect(self.connect_real)
         header.addWidget(demo_button)
         header.addWidget(real_button)
-        restart_button = QPushButton("开始采集／刷新预检")
+        restart_button = self.restart_button = QPushButton("开始采集／刷新预检")
         restart_button.clicked.connect(self.restart_real_capture)
         header.addWidget(restart_button)
         self.pause_button = QPushButton("暂停采集／记录")
@@ -179,28 +208,58 @@ class Window(QMainWindow):
         self.fps_input.setSuffix(" FPS")
         self.fps_input.valueChanged.connect(self.change_rate)
         controls.addWidget(self.fps_input)
+        controls.addWidget(QLabel("定位间隔"))
+        self.localization_input = QDoubleSpinBox()
+        self.localization_input.setRange(0, 60)
+        self.localization_input.setDecimals(2)
+        self.localization_input.setSingleStep(.5)
+        self.localization_input.setSuffix(" s")
+        self.localization_input.setValue(self.localization_interval_s)
+        self.localization_input.setToolTip("0 为连续计算；仅定位按此间隔处理最新原图。预览与曝光独立运行，正式记录仍需逐个完成有效定位样本。")
+        self.localization_input.valueChanged.connect(self.change_localization_interval)
+        controls.addWidget(self.localization_input)
         self.mode = QComboBox()
-        self.mode.addItems(["测量 · 未饱和", "找光 · 轻微过曝"])
+        self.mode.addItems(["测量 · 未饱和", "找光 · 未饱和"])
         self.mode.currentIndexChanged.connect(self.change_mode)
         controls.addWidget(self.mode)
         self.auto_exposure_input = QCheckBox("曝光稳定")
         self.auto_exposure_input.setChecked(True)
-        self.auto_exposure_input.setToolTip("开启时自动调节曝光；关闭后保持曝光不变，可在 BeamMic 手动设置。已发出的指令会完成，旧帧和无效图像仍不进入测量。")
+        self.auto_exposure_input.setToolTip("无光斑时曝光按50 ms阶梯搜索，最高400 ms或设备上限；98%仅作参考，信号充足且未饱和便保持当前曝光，通常接受峰值70%～99%。档位受限时优先保留较低未饱和档位，连续3帧后稳定。框选不改变全图曝光统计。未知逐帧曝光/量程时仅控制预览，不开放正式测量。关闭后保持当前曝光。")
         self.auto_exposure_input.toggled.connect(self.change_auto_exposure)
         controls.addWidget(self.auto_exposure_input)
-        select_button = QPushButton("框选主光斑")
+        self.preview_priority_input = QCheckBox("优先刷新")
+        self.preview_priority_input.setChecked(True)
+        self.preview_priority_input.setToolTip("保持请求帧率；设备或接口较慢时实报收到的快照率，仅显示本身持续过慢时降档。")
+        controls.addWidget(self.preview_priority_input)
+        select_button = self.select_button = QPushButton("框选主光斑")
         select_button.setCheckable(True)
         clear_button = QPushButton("清除框选")
         clear_button.clicked.connect(self.clear_selection)
         controls.addWidget(select_button)
         controls.addWidget(clear_button)
-        self.exposure_label = QLabel("等待图像")
-        controls.addWidget(self.exposure_label, 1)
         outer.addLayout(controls)
+        exposure_row = QHBoxLayout()
+        exposure_row.addWidget(QLabel("曝光时长"))
+        self.exposure_value_label = QLabel("—")
+        self.exposure_value_label.setMinimumWidth(100)
+        self.exposure_value_label.setStyleSheet("font-size:18px; font-weight:600; color:#7ce5cb")
+        exposure_row.addWidget(self.exposure_value_label)
+        self.exposure_down_button = QPushButton("↓ −10%")
+        self.exposure_up_button = QPushButton("↑ +10%")
+        for button, direction in ((self.exposure_down_button, -1), (self.exposure_up_button, 1)):
+            button.setEnabled(False)
+            button.setToolTip("关闭曝光稳定后可用；上下方向键同效。优先调整10%，无变化则以10 μs请求边界寻找下一可用档位，以实际回读为准。输入框内保留原有方向键功能。")
+            button.clicked.connect(lambda checked=False, step=direction: self.adjust_exposure(step))
+            exposure_row.addWidget(button)
+        self.exposure_label = QLabel("等待图像；关闭曝光稳定后用 ↑ / ↓ 手动调节")
+        self.exposure_label.setWordWrap(True)
+        exposure_row.addWidget(self.exposure_label, 1)
+        outer.addLayout(exposure_row)
         splitter = QSplitter()
         self.view = BeamView()
         self.view.roi_selected.connect(self.select_roi)
         self.view.frame_painted.connect(self.painted)
+        self.view.reference_changed.connect(self.update_circle_button)
         select_button.toggled.connect(self.view.enable_selection)
         image_panel = QWidget()
         image_layout = QVBoxLayout(image_panel)
@@ -219,11 +278,15 @@ class Window(QMainWindow):
         self.fixed_options = QWidget()
         fixed_options_layout = QVBoxLayout(self.fixed_options)
         fixed_options_layout.setContentsMargins(4, 0, 8, 0)
-        self.track_center_input = QCheckBox("追踪新光斑的几何中心")
+        self.track_center_input = QCheckBox("追踪新光斑中心")
         self.track_center_input.setChecked(True)
-        self.track_center_input.setToolTip("仅显示当前主光斑的中心，不保留轨迹；关闭后定位和测量仍继续。")
+        self.track_center_input.setToolTip("显示最新有效定位中心，不保留轨迹；非同帧时标出帧龄，失败或超过2秒隐藏。关闭后定位和测量仍继续。")
         self.connect_centers_input = QCheckBox("连接新光斑中心与光圈中心")
-        self.connect_centers_input.setToolTip("连接实时测量中心与固定圈中心；可独立于追踪标记开启。")
+        self.connect_centers_input.setToolTip("连接最新有效定位中心与参考圈中心；非同帧用虚线并标出帧龄。可独立于追踪标记开启；过期、失败或曝光切换时隐藏。")
+        self.movable_circle_input = QCheckBox("可移动圈")
+        self.movable_circle_input.setToolTip("拖动圈内移动；拖动边缘或滚轮等比例缩放。Ctrl+滚轮缩放画面。取消勾选锁定参考圈；不改变实时定位或测量结果。")
+        self.movable_circle_input.toggled.connect(self.change_movable_circle)
+        fixed_options_layout.addWidget(self.movable_circle_input)
         fixed_options_layout.addWidget(self.track_center_input)
         fixed_options_layout.addWidget(self.connect_centers_input)
         self.track_center_input.toggled.connect(self.change_fixed_display)
@@ -239,6 +302,7 @@ class Window(QMainWindow):
         self.fit_label.setWordWrap(True)
         image_layout.addWidget(self.fit_label)
         self.metrics_label = QLabel("新帧 0 FPS · 有效拟合 0 FPS · 显示 0 FPS")
+        self.metrics_label.setWordWrap(True)
         image_layout.addWidget(self.metrics_label)
         splitter.addWidget(image_panel)
         self.tabs = QTabWidget()
@@ -353,22 +417,57 @@ class Window(QMainWindow):
         self.tabs.addTab(library, "插件库")
         settings_panel = QWidget()
         settings_layout = QFormLayout(settings_panel)
+        self.full_frame_measurement_input = QCheckBox("测量时使用全幅（默认关闭）")
+        self.full_frame_measurement_input.setChecked(self.camera_settings.measurement_full_frame)
+        self.full_frame_measurement_input.setToolTip("关闭：预览和测量都使用保留完整视野的2×2 binning。开启：测量模式使用全幅，找光模式仍用2×2。切换格式会暂停预览并清空旧框选和测量；全幅速度可能较低。")
+        self.full_frame_measurement_input.toggled.connect(self.change_camera_settings)
+        settings_layout.addRow(self.full_frame_measurement_input)
+        self.camera_format_label = QLabel("默认2×2 binning · 保留完整视野")
+        self.camera_format_label.setWordWrap(True)
+        settings_layout.addRow("相机格式", self.camera_format_label)
+        self.algorithm_input = QComboBox()
+        self.algorithm_input.addItem('laserbeamsize · 强度质心／D4σ（默认）', 'laserbeamsize')
+        self.algorithm_input.addItem('原几何中心 · 圆／椭圆边界（手动备选）', 'geometry')
+        self.algorithm_input.setCurrentIndex(0 if self.fit_settings.algorithm == 'laserbeamsize' else 1)
+        settings_layout.addRow('定位算法', self.algorithm_input)
         self.center_input = QComboBox()
-        self.center_input.addItems(["边界拟合圆／椭圆的中心（默认）", "实际光斑区域的面积中心"])
+        self.center_input.addItems(["边界拟合圆／椭圆的中心", "实际光斑区域的面积中心"])
         self.center_input.setCurrentIndex(0 if self.fit_settings.center_mode == "boundary" else 1)
         settings_layout.addRow("定位中心", self.center_input)
         self.boundary_input = QDoubleSpinBox()
         self.boundary_input.setRange(3, 80)
-        self.boundary_input.setDecimals(1)
+        self.boundary_input.setDecimals(8)
         self.boundary_input.setValue(self.fit_settings.boundary_fraction * 100)
         self.boundary_input.setSuffix(" %")
         settings_layout.addRow("相对强度边界", self.boundary_input)
-        explanation = QLabel("扣除背景后，以主光斑峰值的所选百分比确定边界。\n圆孔衍射仅定位中央亮斑，外围环保留显示。\n面积中心按区域面积计算，不按亮度加权；内部暗洞不计入面积。\n更改中心或边界将清空合束测量；束腰二阶矩宽度独立于显示圈。")
+        exact_boundary = QPushButton("使用精确 1/e² 边界（约13.533528%）")
+        self.exact_boundary_button = exact_boundary
+        exact_boundary.clicked.connect(self.exact_boundary)
+        settings_layout.addRow(exact_boundary)
+        self.adaptive_input = QCheckBox("分级定位：8×8粗搜＋局部自适应精校")
+        self.adaptive_input.setChecked(self.fit_settings.adaptive_enabled)
+        settings_layout.addRow(self.adaptive_input)
+        self.sampling_margin_input = QDoubleSpinBox()
+        self.sampling_margin_input.setRange(0, 29)
+        self.sampling_margin_input.setValue(self.fit_settings.sampling_margin * 100)
+        self.sampling_margin_input.setSuffix(" % 工程余量")
+        settings_layout.addRow("保守采样余量", self.sampling_margin_input)
+        self.sampling_hysteresis_input = QDoubleSpinBox()
+        self.sampling_hysteresis_input.setRange(0, 29)
+        self.sampling_hysteresis_input.setValue(self.fit_settings.sampling_hysteresis * 100)
+        self.sampling_hysteresis_input.setSuffix(" %")
+        settings_layout.addRow("升档滞回", self.sampling_hysteresis_input)
+        self.adaptive_input.toggled.connect(self.change_fit_settings)
+        self.sampling_margin_input.valueChanged.connect(self.change_fit_settings)
+        self.sampling_hysteresis_input.valueChanged.connect(self.change_fit_settings)
+        explanation = QLabel("默认调用laserbeamsize，计算原数值图像的强度质心和二阶矩D4σ；仅高斯光斑的D4σ椭圆与1/e²边界等效。\n原几何中心算法仅在手动选择后运行，默认算法失败不会自动切换。\n边界百分比、面积中心和分级精校仅适用于几何备选。切换算法会清空当前合束测量；束腰仍使用原始数值帧。")
         explanation.setWordWrap(True)
         settings_layout.addRow(explanation)
         self.center_input.currentIndexChanged.connect(self.change_fit_settings)
         self.boundary_input.valueChanged.connect(self.change_fit_settings)
-        self.tabs.addTab(settings_panel, "定位设置")
+        self.algorithm_input.currentIndexChanged.connect(self.change_fit_settings)
+        self.update_algorithm_controls()
+        self.tabs.addTab(settings_panel, "设置")
         diagnostics = QWidget()
         dlayout = QVBoxLayout(diagnostics)
         report_button = QPushButton("导出兼容性／性能报告（不含图像）")
@@ -433,15 +532,22 @@ class Window(QMainWindow):
             self.diagnostic_status.setText(str(error))
 
     def analyze(self):
+        localizer = SpotLocalizer()
         while not self.analyzer_stop.wait(0.005):
+            if time.monotonic() - self.last_analysis_started < self.localization_interval_s:
+                continue
             job = self.jobs.take()
             if job is None:
                 continue
             frame, selection, generation, selection_generation, settings = job
             start = time.monotonic()
+            profile_started = time.perf_counter()
+            self.last_analysis_started = start
+            self.analysis_starts.append(start)
             try:
-                fit = fit_beam(frame, selection, settings)
-                self.signals.fit_ready.emit((frame, fit, generation, selection_generation, time.monotonic() - start))
+                fit = localizer.fit(frame, selection, settings, identity=(generation, selection_generation))
+                self.signals.fit_ready.emit((frame, fit, generation, selection_generation,
+                                            time.perf_counter() - profile_started, localizer.diagnostics()))
             except Exception as error:
                 self.signals.bridge_event.emit((generation, {"type": "error", "message": "拟合失败：" + str(error)}))
 
@@ -459,19 +565,32 @@ class Window(QMainWindow):
         self.exposure = ExposureController()
         self.exposure.set_enabled(self.auto_exposure_input.isChecked())
         self.pending_exposure = False
+        self.last_control_error = None
+        self.camera_phase = "disconnected"
+        self.control_history.clear()
+        self.restarting = False
+        self.restart_button.setEnabled(True)
         self.capture_ready = False
         self.received_rate, self.fit_rate, self.display_rate = RateMeter(), RateMeter(), RateMeter()
-        self.processed_rate = RateMeter()
+        self.processed_rate = RateMeter(max(10., 3 * self.localization_interval_s))
         self.last_frame_ns = self.last_fit_ns = 0
         self.last_stable_fit_ns = 0
         self.last_good_fit = None
         self.last_good_fit_ns = 0
         self.last_control_generation = 0
         self.fit_times_ms.clear()
+        self.last_analysis_started = -float('inf')
+        self.analysis_starts.clear()
         self.latencies.clear()
         self.rate.configure(self.fps_input.value())
         self.next_render = 0
         self.control_report = None
+        self.format_switching = False
+        self.applied_camera_format = None
+        self.format_supported = None
+        self.callback_display_latencies.clear()
+        self.capabilities = {}
+        self.update_exposure_controls()
         self.reset_interactive("相机来源已改变，请重新测量")
         return self.source_generation
 
@@ -500,9 +619,16 @@ class Window(QMainWindow):
         profile, _ = QFileDialog.getOpenFileName(self, "选择设备配置（默认配置支持预览）", str(self.assets / "bridge"), "设备配置 (*.json)")
         if not profile:
             return
+        report_path, _ = QFileDialog.getOpenFileName(self, "选择曝光预检报告（取消将只允许预览）", str(Path(profile).parent), "预检报告 (*.json)")
+        self.connect_bridge(executable, profile, report_path)
+
+    def connect_bridge(self, executable, profile, report_path=None, preview_exposure_us=None, auto_preview_exposure=False):
+        """Connect using explicit local paths, with the same verification as the dialog."""
         old_source, self.source = self.source, None
         generation = self.begin_source()
-        report_path, _ = QFileDialog.getOpenFileName(self, "选择曝光预检报告（取消将只允许预览）", str(Path(profile).parent), "预检报告 (*.json)")
+        initial_format = self.desired_camera_format()
+        if preview_exposure_us is not None:
+            self.auto_exposure_input.setChecked(bool(auto_preview_exposure))
         if report_path:
             try:
                 report = json.loads(Path(report_path).read_text(encoding="utf-8"))
@@ -537,7 +663,7 @@ class Window(QMainWindow):
                         self.signals.bridge_event.emit((generation, message))
                 client = BridgeClient(Path(executable), Path(profile), receive)
                 holder.append(client)
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 60
                 while not client.capabilities and time.monotonic() < deadline and not self.closing:
                     if client.process.poll() is not None:
                         raise RuntimeError("桥接启动失败，请查看状态报告")
@@ -545,7 +671,29 @@ class Window(QMainWindow):
                 ensure_open()
                 if not client.capabilities:
                     raise RuntimeError("接口能力检查超时")
-                client.command("probe")
+                try:
+                    client.synchronize_clock()
+                except RuntimeError:
+                    pass  # Older bridges retain explicitly labelled wall-clock timing.
+                # The new bridge already probes a stopped source before its
+                # first capability report. Avoid repeating full-array discovery
+                # on a preview connection; old/incomplete bridges still probe.
+                startup_fields = ('minimum_us','maximum_us','step_us','current_exposure_setting_us','diagnostics')
+                if (self.control_report is not None or not client.capabilities.get('source')
+                        or not client.capabilities.get('exposure_control')
+                        or any(client.capabilities.get(key) is None for key in startup_fields)):
+                    client.command("probe")
+                ensure_open()
+                if preview_exposure_us is not None:
+                    reply = client.command("set_preview_exposure", purpose="preview", exposure_us=preview_exposure_us)
+                    self.signals.bridge_event.emit((generation, {"type": "log", "message":
+                        f"预览曝光设置已回读：{reply['exposure_setting_us']:.3f} μs；逐帧曝光与量程仍未验证"}))
+                if client.capabilities.get("camera_format", {}).get("configured"):
+                    state = client.command("set_format", format=initial_format, _timeout=30)
+                    self.signals.operation.emit({"kind": "initial_camera_format", "format": initial_format,
+                                                 "state": state, "generation": generation})
+                else:
+                    self.signals.operation.emit({"kind": "camera_format_unavailable", "generation": generation})
                 ensure_open()
                 try:
                     client.command("start")
@@ -582,11 +730,18 @@ class Window(QMainWindow):
         for attribute, key in [("minimum_us", "minimum_us"), ("maximum_us", "maximum_us"), ("step_us", "step_us")]:
             if key in capabilities:
                 setattr(self.exposure, attribute, max(0.000001, float(capabilities[key])))
+        self.exposure.set_preview_ceiling(capabilities.get("preview_maximum_setting_us"))
         self.log_message(json.dumps(capabilities, ensure_ascii=False))
+        self.update_exposure_controls()
 
     def restart_real_capture(self):
-        if not isinstance(self.source, BridgeClient):
+        if not isinstance(self.source, BridgeClient) or self.restarting:
             return
+        if self.pending_exposure or self.format_switching:
+            self.log_message("相机控制尚未结束，请等待回读后再恢复采集")
+            return
+        self.restarting = True
+        self.restart_button.setEnabled(False)
         source, generation = self.source, self.source_generation
         def restart():
             try:
@@ -594,8 +749,9 @@ class Window(QMainWindow):
                 source.command("start")
                 if self.control_report is not None:
                     source.command("claim_exposure")
+                self.signals.operation.emit({"kind": "capture_restarted", "generation": generation})
             except RuntimeError as error:
-                self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation})
+                self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation, "control_error": True})
         self.pool.submit(restart)
 
     def pause_real_capture(self):
@@ -606,7 +762,7 @@ class Window(QMainWindow):
             try:
                 source.command("stop")
             except RuntimeError as error:
-                self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation})
+                self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation, "control_error": True})
         self.pool.submit(pause)
 
     def bridge_event(self, payload):
@@ -625,10 +781,13 @@ class Window(QMainWindow):
         elif kind == "log":
             self.log_message(event.get("message", ""))
         elif kind == "control_state":
+            self.camera_phase = event["phase"]
+            self.control_history.append({"at": time.strftime("%H:%M:%S"), **event})
             self.last_control_generation = max(self.last_control_generation, int(event["generation"]))
             if event["phase"] == "transition":
                 self.frames.clear()
                 self.jobs.clear()
+                self.invalidate_live_fit()
                 if self.capture:
                     if event.get("reason") in ("set_exposure", "probe", "claim_exposure"):
                         self.capture.fits.clear()
@@ -646,6 +805,7 @@ class Window(QMainWindow):
                 self.recorder.note({"kind": "control_state", **event})
                 if event.get("reason") != "probe":
                     self.recorder.stop()
+        self.refresh_exposure_status()
 
     def operation(self, result):
         if self.closing:
@@ -662,12 +822,72 @@ class Window(QMainWindow):
             self.apply_capabilities(self.source.capabilities)
             self.source_label.setText("BeamMic · " + str(self.source.capabilities.get("source", "相机")))
             self.pause_button.setEnabled(True)
+            self.request_camera_format()
+        elif kind in ("camera_format", "initial_camera_format"):
+            self.format_supported = True
+            self.applied_camera_format = result["format"]
+            if "elapsed_ms" in result:
+                self.camera_format_times_ms.append(result["elapsed_ms"])
+            self.format_switching = False
+            state = result["state"]
+            self.camera_format_label.setText(("2×2 binning" if result["format"] == "binning" else "全幅1×1")
+                                            + f" · {state['expected_width']}×{state['expected_height']} · 保留完整视野")
+            self.request_camera_format()
+        elif kind == "camera_format_unavailable":
+            self.format_supported = False
+            self.applied_camera_format = "unchanged"
+            self.camera_format_label.setText("未配置已核对的2×2预设，保留当前相机格式")
+            self.log_message("此设备的原生格式预设未配置，按当前格式预览；软件缩图不会作为硬件binning。")
+        elif kind == "camera_format_error":
+            self.format_switching = False
+            self.applied_camera_format = None
+            self.last_control_error = result["message"]
+            self.camera_format_label.setText("格式切换失败：" + result["message"])
+            self.log_message(result["message"])
         elif kind == "exposure":
             self.pending_exposure = False
             self.exposure.acknowledge(result["value"]["exposure_us"], result["value"]["epoch"])
+        elif kind == "preview_exposure":
+            self.pending_exposure = False
+            value = result["value"]
+            self.exposure.set_preview_ceiling(value.get("effective_maximum_us"))
+            self.exposure.acknowledge_preview(value["exposure_setting_us"], value["exposure_epoch"], value["control_generation"])
+            self.recorder.note({"kind": "preview_exposure", **value})
         elif kind == "exposure_canceled":
             self.pending_exposure = False
-            self.exposure.reject_request("自动曝光已关闭，等待当前曝光的有效帧")
+            self.exposure.pending_us = self.exposure.pending_epoch = None
+            self.exposure.invalidate("自动曝光已关闭，等待当前曝光的有效帧")
+        elif kind == "manual_exposure":
+            self.pending_exposure = False
+            report = result["report"]
+            self.manual_exposure_history.append(report)
+            value = report["value"]
+            if value is not None:
+                self.exposure.reset_scene()
+                if result["preview"]:
+                    self.exposure.set_preview_ceiling(value.get("effective_maximum_us"))
+                    self.capabilities["current_exposure_setting_us"] = report["actual_us"]
+                    self.exposure.acknowledge_preview(report["actual_us"], value["exposure_epoch"], value["control_generation"])
+                else:
+                    self.exposure.acknowledge(report["actual_us"], value["epoch"])
+            if not report["changed"] and not self.exposure.enabled:
+                self.exposure.invalidate("保持当前曝光：已到设备上限/下限或未发现下一可用档位")
+            self.recorder.note({"kind": "manual_exposure", **report})
+            self.log_message("手动曝光：" + format_exposure(report["actual_us"]) + f" · 请求 {len(report['attempts'])} 次")
+        elif kind == "manual_exposure_error":
+            self.pending_exposure = False
+            self.last_control_error = result["message"]
+            self.exposure.reject_request("手动曝光失败：" + result["message"])
+            self.log_message(self.exposure.state.reason)
+        elif kind == "capture_restarted":
+            self.restarting = False
+            self.restart_button.setEnabled(True)
+            self.last_control_error = None
+            self.camera_phase = "accepting"
+            self.exposure.preview_error = None
+            self.exposure.pending_us = self.exposure.pending_epoch = None
+            self.exposure.reset_scene("采集已恢复，等待新帧和曝光稳定")
+            self.log_message("已恢复采集，等待新控制代次的有效帧")
         elif kind == "installed":
             self.installing = False
             self.reload_plugins()
@@ -692,15 +912,27 @@ class Window(QMainWindow):
             except (OSError, ValueError, TypeError) as error:
                 self.log_message("状态报告导出失败：" + str(error))
         elif kind == "error":
+            control_error = result.get("control_error", self.pending_exposure or self.restarting)
             self.pending_exposure = False
             self.installing = False
+            self.restarting = False
+            self.restart_button.setEnabled(True)
+            if control_error:
+                self.last_control_error = result["message"]
+                self.control_history.append({"at": time.strftime("%H:%M:%S"), "type": "command_error", "message": result["message"]})
             self.exposure.reject_request(result["message"])
             self.log_message(result["message"])
             self.capture_label.setText(result["message"])
+        self.update_exposure_controls()
+        self.refresh_exposure_status()
 
     def tick(self):
+        if self.format_switching:
+            return
         now = time.monotonic()
-        if now < self.next_render:
+        # The bridge already limits callback acceptance to the requested FPS.
+        # A second UI deadline can hold a ready frame for another whole period.
+        if now < self.next_render and not isinstance(self.source, BridgeClient):
             return
         packet = self.frames.take()
         if packet is None:
@@ -728,6 +960,9 @@ class Window(QMainWindow):
             self.release_fixed_circle()
         self.coordinate_key = frame.coordinate_key
         self.last_frame = frame
+        if frame.metadata.get("acquisition_format") in ("binning", "full"):
+            self.camera_format_label.setText(("2×2 binning" if frame.metadata["acquisition_format"] == "binning" else "全幅1×1")
+                                            + f" · {frame.shape[1]}×{frame.shape[0]} · 保留完整视野")
         if isinstance(frame, PreviewFrame):
             self.capture_ready = False
             self.capture = None
@@ -743,10 +978,22 @@ class Window(QMainWindow):
             age = max(0, (time.monotonic_ns() - reference_ns) / 1e9)
             self.view.set_fit_freshness(False, age, failed=not self.last_fit.valid)
         self.jobs.put((frame, self.view.selection, generation, self.selection_generation, self.fit_settings))
-        request = self.exposure.inspect(frame, self.view.selection) if self.source and self.capture_ready else None
-        if not self.capture_ready:
+        preview_control = bool(isinstance(frame, PreviewFrame) and isinstance(self.source, BridgeClient)
+                               and self.capabilities.get("exposure_control"))
+        exposure_started = time.perf_counter()
+        if self.pending_exposure:
+            # A manual write may still be in flight when auto is re-enabled.
+            # Do not create an unsubmitted auto request while that worker owns
+            # the camera; its final readback/epoch must be acknowledged first.
+            request = None
+        elif preview_control:
+            request = self.exposure.inspect_preview(frame)
+        else:
+            request = self.exposure.inspect(frame) if self.source and self.capture_ready else None
+        self.exposure_times_ms.append((time.perf_counter()-exposure_started)*1000)
+        if not self.capture_ready and not preview_control:
             self.exposure.invalidate("仅预览：需通过当前配置的曝光预检")
-        if request is not None and self.source and not self.pending_exposure and self.capture_ready:
+        if request is not None and self.source and not self.pending_exposure and (self.capture_ready or preview_control):
             self.pending_exposure = True
             source = self.source
             def set_exposure():
@@ -754,24 +1001,33 @@ class Window(QMainWindow):
                     if not self.exposure.enabled or generation != self.source_generation:
                         self.signals.operation.emit({"kind": "exposure_canceled", "generation": generation})
                         return
-                    value = source.set_exposure(request)
-                    self.signals.operation.emit({"kind": "exposure", "value": value, "generation": generation})
+                    if preview_control:
+                        value = source.command("set_preview_exposure", purpose="preview", exposure_us=request)
+                    else:
+                        value = source.set_exposure(request)
+                    self.signals.operation.emit({"kind": "preview_exposure" if preview_control else "exposure", "value": value, "generation": generation})
                 except Exception as error:
-                    self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation})
+                    self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation, "control_error": True})
             self.pool.submit(set_exposure)
         if isinstance(frame, PreviewFrame):
-            self.exposure_label.setText("曝光未知 · 仅预览，暂不自动调曝光")
             self.capture_label.setText("已读取数值图像；定位圈仅供预览，曝光与量程验证后开放测量")
-        else:
-            self.exposure_label.setText(f"{frame.exposure_us / 1000:.3f} ms · {self.exposure.state.reason}")
+        self.refresh_exposure_status()
+        self.update_exposure_controls()
 
     def painted(self, identity):
         if self.last_frame and identity == self.last_frame.frame_id:
             self.display_rate.add(identity)
-            self.latencies.append((time.monotonic_ns() - self.last_frame.received_ns) / 1e6)
+            host_latency = (time.monotonic_ns() - self.last_frame.received_ns) / 1e6
+            received_perf = self.last_frame.metadata.get("transport_received_perf_ns")
+            if received_perf is not None:
+                host_latency = (time.perf_counter_ns() - received_perf) / 1e6
+            self.latencies.append(host_latency)
+            callback_latency = self.last_frame.metadata.get("callback_to_host_receive_ms")
+            if callback_latency is not None:
+                self.callback_display_latencies.append(callback_latency + host_latency)
 
     def fit_result(self, result):
-        frame, fit, generation, selection_generation, elapsed = result
+        frame, fit, generation, selection_generation, elapsed = result[:5]
         if generation != self.source_generation or selection_generation != self.selection_generation or self.closing:
             return
         if self.last_frame and frame.coordinate_key != self.last_frame.coordinate_key:
@@ -780,11 +1036,18 @@ class Window(QMainWindow):
             return
         if frame.metadata.get("control_generation", 0) < self.last_control_generation:
             return
+        if self.pending_exposure or self.exposure.pending_us is not None:
+            return
+        if self.last_frame and frame.exposure_epoch != self.last_frame.exposure_epoch:
+            return
         if self.last_fit and fit.frame_id <= self.last_fit.frame_id:
             return
         self.last_fit, self.last_fit_ns = fit, frame.received_ns
         self.fit_times_ms.append(elapsed * 1000)
-        self.recorder.note({"kind": "fit", "frame_id": frame.frame_id, "fit": fit.to_dict(), "fit_ms": elapsed * 1000})
+        if len(result) > 5:
+            self.localization_diagnostics.append({"frame_id": frame.frame_id, **result[5]})
+        self.recorder.note({"kind": "fit", "frame_id": frame.frame_id, "fit": fit.to_dict(), "fit_ms": elapsed * 1000,
+                            "localization": result[5] if len(result) > 5 else None})
         self.processed_rate.add(frame.frame_id)
         stable = (self.capture_ready and self.exposure.state.stable and self.exposure.state.mode == "measurement"
                   and frame.exposure_epoch == self.exposure.state.epoch
@@ -807,11 +1070,15 @@ class Window(QMainWindow):
         if self.last_frame and frame.frame_id == self.last_frame.frame_id:
             self.view.set_image(frame, fit)
         if fit.radius_minor > 0:
-            mode = "边界拟合中心" if fit.center_mode == "boundary" else "面积中心"
-            self.fit_label.setText(f"{mode} ({fit.center_x:.2f}, {fit.center_y:.2f}) px · "
+            if fit.boundary_kind == 'second_moment_d4sigma':
+                self.fit_label.setText(f"laserbeamsize 强度质心 ({fit.center_x:.2f}, {fit.center_y:.2f}) px · "
+                                       f"D4σ长／短轴直径 {2*fit.radius_major:.2f} / {2*fit.radius_minor:.2f} px · {fit.reason}")
+            else:
+                mode = "边界拟合中心" if fit.center_mode == "boundary" else "面积中心"
+                self.fit_label.setText(f"{mode} ({fit.center_x:.2f}, {fit.center_y:.2f}) px · "
                                    f"{fit.boundary_fraction:.1%} 边界半轴 {fit.radius_major:.2f} / {fit.radius_minor:.2f} px · {fit.reason}\n"
                                    f"边界中心 ({fit.boundary_center[0]:.2f}, {fit.boundary_center[1]:.2f}) · "
-                                   f"面积中心 ({fit.area_center_x:.2f}, {fit.area_center_y:.2f}) px")
+                                       f"面积中心 ({fit.area_center_x:.2f}, {fit.area_center_y:.2f}) px")
         else:
             self.fit_label.setText(fit.reason)
         if self.capture:
@@ -846,13 +1113,19 @@ class Window(QMainWindow):
                     plugin.publish(descriptor, fit)
 
     def update_status(self):
+        self.update_exposure_controls()
+        self.refresh_exposure_status()
         latency = float(np.percentile(self.latencies, 95)) if self.latencies else 0
         label = "预览快照（来源未验证）" if isinstance(self.last_frame, PreviewFrame) else "测量快照"
-        self.metrics_label.setText(f"{label} {self.received_rate.fps:.1f} FPS · 有效拟合 {self.fit_rate.fps:.1f} FPS · "
+        self.metrics_label.setText(f"{label} {self.received_rate.fps:.1f} FPS · 定位 {self.processed_rate.fps:.2f} Hz · 有效拟合 {self.fit_rate.fps:.1f} FPS · "
                                   f"显示 {self.display_rate.fps:.1f} FPS · 收帧→显示 P95 {latency:.1f} ms · 当前目标 {self.rate.current:g}")
+        if self.callback_display_latencies:
+            self.metrics_label.setText(self.metrics_label.text() + f" · SDK回调→显示估计 P95 {np.percentile(self.callback_display_latencies, 95):.1f} ms")
         # Fitting has its own latest-frame mailbox; slow analysis must not throttle preview.
         render_latency = float(np.percentile(self.view.render_times_ms, 95)) if self.view.render_times_ms else 0
-        lowered = self.rate.observe(self.received_rate.fps, render_latency)
+        observed = (self.rate.current if self.preview_priority_input.isChecked() and render_latency <= 200
+                    else self.received_rate.fps)
+        lowered = self.rate.observe(observed, render_latency)
         if lowered is not None:
             self.log_message(f"吞吐或延迟不稳定，目标速率自动降低到 {lowered:g} FPS")
             if self.source:
@@ -862,8 +1135,10 @@ class Window(QMainWindow):
             if self.exposure.state.reason != "超过2秒没有新帧":
                 self.exposure.invalidate("超过2秒没有新帧")
                 self.capture = None
-                self.capture_label.setText("测量暂停：没有新帧，请检查相机与遮光。")
+                detail = self.last_control_error or ("采集已暂停，可点击开始采集／刷新预检恢复" if self.camera_phase == "paused" else "没有新帧，请检查相机与遮光。")
+                self.capture_label.setText("测量暂停：" + detail)
                 self.reset_interactive("没有新帧，请重新测量")
+            self.metrics_label.setText(self.metrics_label.text() + f" · 已{(time.monotonic_ns()-self.last_frame_ns)/1e9:.1f} s无新帧")
         if self.last_fit_ns:
             reference_ns = self.last_good_fit_ns if self.last_fit and not self.last_fit.valid and self.last_good_fit else self.last_fit_ns
             age = max(0, (time.monotonic_ns() - reference_ns) / 1e9)
@@ -878,16 +1153,22 @@ class Window(QMainWindow):
         fixed = self.view.fixed_fit is not None
         self.fixed_options.setVisible(fixed)
         for checkbox, value in ((self.track_center_input, self.view.track_center),
-                                (self.connect_centers_input, self.view.connect_centers)):
+                                (self.connect_centers_input, self.view.connect_centers),
+                                (self.movable_circle_input, self.view.fixed_editable)):
             checkbox.blockSignals(True)
             checkbox.setChecked(value)
             checkbox.blockSignals(False)
         if fixed:
-            self.circle_note.setText("紫色＋：固定圈中心；白色×：实时中心；黄色线：两中心连线。\n"
-                                     "定位不可靠时隐藏实时标记和连线，固定参考保持。")
+            self.circle_note.setText("紫色＋：参考圈中心；白色×：最新定位；非同帧以虚线和帧龄标明，失败或超2 s隐藏。\n"
+                                     + ("拖动圈内移动；边缘拖动或滚轮缩放。Ctrl+滚轮缩放画面。"
+                                        if self.view.fixed_editable else "勾选可移动圈后可拖动、缩放；参考圈不作为测量结果。"))
         else:
-            self.circle_note.setText("蓝色外缘对应所选相对强度；白色表示显示峰值，饱和状态以提示为准。\n"
-                                     "圈默认标出中心；实际定位和测量持续更新。")
+            if self.fit_settings.algorithm == 'laserbeamsize':
+                self.circle_note.setText("光圈表示D4σ二阶矩椭圆，十字表示强度质心；仅高斯光斑时等效于1/e²边界。\n"
+                                         "饱和状态以提示为准；实际定位和测量持续更新。")
+            else:
+                self.circle_note.setText("蓝色外缘对应所选相对强度；白色表示显示峰值，饱和状态以提示为准。\n"
+                                         "圈默认标出中心；实际定位和测量持续更新。")
         self.fixed_circle_button.setText("解除固定" if fixed else "固定圈")
         self.fixed_circle_button.setEnabled(self.auto_circle.isChecked() and
                                             (fixed or bool(self.view.current_fit and self.view.current_fit.valid
@@ -904,30 +1185,69 @@ class Window(QMainWindow):
     def change_fixed_display(self, *_):
         self.view.set_fixed_display(self.track_center_input.isChecked(), self.connect_centers_input.isChecked())
 
+    def change_movable_circle(self, enabled):
+        if enabled:
+            self.select_button.setChecked(False)
+        self.view.set_fixed_editable(enabled)
+        self.update_circle_button()
+
     def release_fixed_circle(self):
         self.view.clear_fixed_circle()
         self.update_circle_button()
 
+    def exact_boundary(self):
+        self.fit_settings = replace(self.fit_settings, boundary_fraction=math.exp(-2))
+        self.boundary_input.blockSignals(True)
+        self.boundary_input.setValue(self.fit_settings.boundary_fraction * 100)
+        self.boundary_input.blockSignals(False)
+        self.change_fit_settings()
+
     def change_fit_settings(self, *_):
-        self.fit_settings = FitSettings(boundary_fraction=self.boundary_input.value() / 100,
-                                        center_mode="boundary" if self.center_input.currentIndex() == 0 else "area")
+        # Changing the center or sampling policy must not round an exact e^-2
+        # threshold through the spinbox's display precision.
+        fraction = self.boundary_input.value() / 100 if self.sender() is self.boundary_input else self.fit_settings.boundary_fraction
+        self.fit_settings = replace(self.fit_settings, algorithm=self.algorithm_input.currentData(), boundary_fraction=fraction,
+                                   center_mode="boundary" if self.center_input.currentIndex() == 0 else "area",
+                                   adaptive_enabled=self.adaptive_input.isChecked(),
+                                   sampling_margin=self.sampling_margin_input.value() / 100,
+                                   sampling_hysteresis=self.sampling_hysteresis_input.value() / 100)
+        self.update_algorithm_controls()
         self.selection_generation += 1
         self.jobs.clear()
         self.last_fit = None
+        self.last_good_fit = None
+        self.last_good_fit_ns = self.last_stable_fit_ns = 0
+        self.capture = None
         self.view.current_fit = None
+        self.view.overlays(None, [])
         self.release_fixed_circle()
         if self.interactive != "waist":
             self.reset_interactive("定位定义已改变，近远红蓝中心均需重新记录")
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-        self.settings_path.write_text(json.dumps({"center_mode": self.fit_settings.center_mode,
-                                                 "boundary_fraction": self.fit_settings.boundary_fraction}), encoding="utf-8")
+        self.settings_path.write_text(json.dumps(vars(self.fit_settings)), encoding="utf-8")
         self.capture_label.setText("定位定义已改变，请重新测量；设置已保存。")
+
+    def update_algorithm_controls(self):
+        geometric = self.fit_settings.algorithm == 'geometry'
+        for widget in (self.center_input, self.boundary_input, self.exact_boundary_button,
+                       self.adaptive_input, self.sampling_hysteresis_input):
+            widget.setEnabled(geometric)
 
     def change_rate(self, value):
         self.rate.configure(value)
         self.next_render = 0
         if self.source:
             self.pool.submit(self.source.set_rate, value)
+
+    def change_localization_interval(self, value):
+        self.localization_interval_s = float(value)
+        self.processed_rate = RateMeter(max(10., 3 * self.localization_interval_s))
+        self.last_analysis_started = -float('inf')
+        self.analysis_starts.clear()
+        self.jobs.clear()
+        if self.capture:
+            self.capture.fits.clear()
+            self.capture_label.setText("定位间隔已改变，正式记录重新累计有效定位样本")
 
     def change_mode(self, index):
         if index == 1 and self.interactive:
@@ -938,12 +1258,97 @@ class Window(QMainWindow):
             return
         self.exposure.set_mode("finding" if index else "measurement")
         self.capture = None
+        self.request_camera_format()
 
     def change_auto_exposure(self, enabled):
         self.exposure.set_enabled(enabled)
         if self.capture:
             self.capture.fits.clear()
         self.capture_label.setText("曝光策略已切换，等待有效的新帧；当前记录将重新累计。")
+        self.update_exposure_controls()
+
+    def current_exposure_us(self):
+        if self.exposure.pending_us is not None and not self.pending_exposure:
+            return self.exposure.pending_us
+        if isinstance(self.last_frame, PreviewFrame):
+            return self.last_frame.metadata.get("exposure_setting_us")
+        if self.last_frame is not None:
+            return self.last_frame.exposure_us
+        return self.capabilities.get("current_exposure_setting_us")
+
+    def manual_exposure_available(self):
+        return bool(self.source and not self.closing and not self.exposure.enabled
+                    and (self.capabilities.get("simulated") or self.capabilities.get("exposure_control"))
+                    and not self.format_switching and not self.pending_exposure
+                    and self.exposure.pending_us is None and self.current_exposure_us() is not None
+                    and self.last_frame_ns and time.monotonic_ns() - self.last_frame_ns < 2_000_000_000)
+
+    def update_exposure_controls(self):
+        self.exposure_value_label.setText(format_exposure(self.current_exposure_us()))
+        available = self.manual_exposure_available()
+        self.exposure_down_button.setEnabled(available)
+        self.exposure_up_button.setEnabled(available)
+
+    def refresh_exposure_status(self):
+        # Status must advance even when the SDK has stopped producing frames.
+        if self.last_control_error:
+            reason = "控制失败：" + self.last_control_error + "；请点击开始采集／刷新预检恢复"
+        else:
+            reason = self.exposure.state.reason
+        if self.camera_phase == "paused":
+            reason = "采集已暂停 · " + reason
+        elif self.camera_phase == "transition":
+            reason = "相机控制中 · " + reason
+        prefix = "设置回读 · 逐帧曝光未知 · 仅预览 · " if isinstance(self.last_frame, PreviewFrame) else ""
+        self.exposure_label.setText(prefix + reason)
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down)
+                and not event.modifiers() and isinstance(watched, QWidget)
+                and watched.window() is self and not self.exposure.enabled):
+            focus = QApplication.focusWidget()
+            while focus is not None and focus is not self:
+                if isinstance(focus, (QAbstractSpinBox, QLineEdit, QComboBox, QAbstractItemView, QPlainTextEdit, QTextEdit)):
+                    return super().eventFilter(watched, event)
+                focus = focus.parentWidget()
+            self.adjust_exposure(1 if event.key() == Qt.Key.Key_Up else -1)
+            return True
+        return super().eventFilter(watched, event)
+
+    def adjust_exposure(self, direction):
+        if not self.manual_exposure_available():
+            return
+        source, generation = self.source, self.source_generation
+        current = self.current_exposure_us()
+        minimum, maximum = self.exposure.minimum_us, self.exposure.maximum_us
+        preview = isinstance(self.last_frame, PreviewFrame)
+        self.pending_exposure = True
+        self.invalidate_live_fit()
+        self.exposure.invalidate("手动调整曝光，等待相机回读和新帧")
+        if self.capture:
+            self.capture.fits.clear()
+            self.capture.exposure_us = None
+        self.update_exposure_controls()
+        def adjust():
+            try:
+                def setter(requested):
+                    if preview:
+                        return source.command("set_preview_exposure", purpose="preview", exposure_us=requested)
+                    return source.set_exposure(requested)
+                report = adjust_manual_exposure(current, direction, minimum, maximum, setter,
+                    canceled=lambda: self.closing or self.exposure.enabled or generation != self.source_generation)
+                self.signals.operation.emit({"kind": "manual_exposure", "report": report,
+                                             "preview": preview, "generation": generation})
+            except Exception as error:
+                self.signals.operation.emit({"kind": "manual_exposure_error", "message": str(error), "generation": generation})
+        self.pool.submit(adjust)
+
+    def invalidate_live_fit(self):
+        self.jobs.clear()
+        self.last_fit = self.last_good_fit = None
+        self.last_fit_ns = self.last_good_fit_ns = self.last_stable_fit_ns = 0
+        self.view.overlays(None, [shape for shapes in self.overlays.values() for shape in shapes])
+        self.view.set_fit_freshness(False, 3)
 
     def measurement_mode(self):
         self.mode.blockSignals(True)
@@ -951,11 +1356,56 @@ class Window(QMainWindow):
         self.mode.blockSignals(False)
         if self.exposure.state.mode != "measurement":
             self.exposure.set_mode("measurement")
+        self.request_camera_format()
+
+    def desired_camera_format(self):
+        return self.camera_settings.format_for_mode(self.mode.currentIndex() == 0)
+
+    def change_camera_settings(self, enabled):
+        self.camera_settings = CameraSettings(bool(enabled))
+        try:
+            self.camera_settings.save(self.camera_settings_path)
+        except OSError as error:
+            self.log_message("采集设置保存失败：" + str(error))
+        if not isinstance(self.source, BridgeClient):
+            self.camera_format_label.setText("测量模式使用全幅 · 实机连接后生效" if enabled else "默认2×2 binning · 保留完整视野")
+        self.request_camera_format()
+
+    def request_camera_format(self):
+        if not isinstance(self.source, BridgeClient) or self.closing or self.format_switching or self.format_supported is False:
+            return
+        target = self.desired_camera_format()
+        if target == self.applied_camera_format:
+            return
+        self.format_switching = True
+        self.exposure.reset_scene('采集格式改变，重新稳定曝光')
+        self.frames.clear()
+        self.jobs.clear()
+        self.selection_generation += 1
+        self.view.selection = None
+        self.last_fit = self.last_good_fit = None
+        self.last_fit_ns = self.last_good_fit_ns = self.last_stable_fit_ns = 0
+        self.view.overlays(None, [])
+        self.release_fixed_circle()
+        self.reset_interactive("相机格式改变，旧框选及测量已清空，请重新测量")
+        self.capture_ready = False
+        self.camera_format_label.setText("正在切换相机格式，等待新尺寸图像…")
+        source, generation = self.source, self.source_generation
+        def switch():
+            started = time.monotonic()
+            try:
+                state = source.command("set_format", format=target, _timeout=30)
+                self.signals.operation.emit({"kind": "camera_format", "format": target, "state": state,
+                                             "elapsed_ms": (time.monotonic() - started) * 1000, "generation": generation})
+            except Exception as error:
+                self.signals.operation.emit({"kind": "camera_format_error", "message": str(error), "generation": generation})
+        self.pool.submit(switch)
 
     def select_roi(self, selection):
         self.release_fixed_circle()
         self.selection_generation += 1
-        self.exposure.invalidate("主光斑选择已改变")
+        self.invalidate_live_fit()
+        self.exposure.reset_scene("主光斑选择已改变")
         self.capture = None
         self.jobs.clear()
         if self.interactive and self.interactive in self.plugins:
@@ -970,7 +1420,7 @@ class Window(QMainWindow):
         if isinstance(self.source, Simulator):
             self.source.plane = "near" if self.demo_plane.currentIndex() == 0 else "far"
             self.source.color = "red" if self.demo_color.currentIndex() == 0 else "blue"
-            self.exposure.invalidate("切换光束，等待曝光稳定")
+            self.exposure.reset_scene("切换光束，等待曝光稳定")
 
     def sim_move(self, dx, dy):
         if isinstance(self.source, Simulator):
@@ -1248,6 +1698,9 @@ class Window(QMainWindow):
                 self.log_message("已有测量／引导任务，请等待。")
                 return
             self.measurement_mode()
+            if self.format_switching:
+                self.log_message("正在切换测量格式；新尺寸及曝光预检就绪后请重新开始记录。")
+                return
             self.capture_owner = identity
             self.capture = Capture(event["role"], event.get("samples", 20), self.exposure.state.epoch,
                                    self.last_frame.coordinate_key, self.last_frame.frame_id,
@@ -1271,11 +1724,37 @@ class Window(QMainWindow):
                   "receive_to_display_p95_ms": float(np.percentile(self.latencies, 95)) if self.latencies else None,
                   "latency_scope": "host_receive_to_paint; camera/vendor latency is not included",
                   "hardware_alignment_acceptance": "pending", "active_plugins": list(self.plugins)}
-        report["spot_definition"] = {"center_mode": self.fit_settings.center_mode,
-                                     "boundary_fraction": self.fit_settings.boundary_fraction,
-                                     "boundary_kind": "relative_intensity"}
+        moment = self.fit_settings.algorithm == 'laserbeamsize'
+        report["spot_definition"] = {"algorithm": self.fit_settings.algorithm,
+                                     "center_mode": 'intensity' if moment else self.fit_settings.center_mode,
+                                     "boundary_fraction": math.exp(-2) if moment else self.fit_settings.boundary_fraction,
+                                     "boundary_kind": 'second_moment_d4sigma' if moment else 'relative_intensity'}
         report["auto_exposure"] = self.exposure.enabled
+        report["exposure_policy"] = vars(self.exposure.policy)
+        report["exposure_state"] = vars(self.exposure.state)
+        report["camera_phase"] = self.camera_phase
+        report["last_control_error"] = self.last_control_error
+        report["recent_control_events"] = list(self.control_history)
+        report["preview_effective_maximum_us"] = self.exposure.preview_maximum_us
+        report["camera_settings"] = {"measurement_full_frame": self.camera_settings.measurement_full_frame,
+                                      "requested_format": self.desired_camera_format(), "applied_format": self.applied_camera_format}
+        report["callback_to_display_p50_ms"] = float(np.percentile(self.callback_display_latencies, 50)) if self.callback_display_latencies else None
+        report["callback_to_display_p95_ms"] = float(np.percentile(self.callback_display_latencies, 95)) if self.callback_display_latencies else None
+        report["callback_latency_scope"] = "startup-synchronized vendor callback entry to Qt paint event; excludes exposure/USB before notification and physical screen scanout"
+        report["latency_clock_uncertainty_ms"] = getattr(self.source, "clock_uncertainty_ms", None)
+        report["preview_priority"] = self.preview_priority_input.isChecked()
         report["fit_p95_ms"] = float(np.percentile(self.fit_times_ms, 95)) if self.fit_times_ms else None
+        report["fit_p50_ms"] = float(np.percentile(self.fit_times_ms, 50)) if self.fit_times_ms else None
+        report["hierarchical_localization"] = {"settings": vars(self.fit_settings),
+                                               "recent": list(self.localization_diagnostics),
+                                               "note": "软件分箱不减少SDK全幅读取；n包含硬件倍率；坐标为采集栅格像素；工程余量不是置信区间"}
+        report["localization_interval_s"] = self.localization_interval_s
+        starts = list(self.analysis_starts)
+        intervals = np.diff(starts)
+        report["localization_start_interval_p50_s"] = float(np.percentile(intervals, 50)) if len(intervals) else None
+        report["localization_start_interval_p95_s"] = float(np.percentile(intervals, 95)) if len(intervals) else None
+        report["processed_localization_fps"] = self.processed_rate.fps
+        report["measurement_sample_note"] = "正式多帧记录逐个累计有效定位样本；预览帧率不等于定位样本率"
         report["render_p95_ms"] = float(np.percentile(self.view.render_times_ms, 95)) if self.view.render_times_ms else None
         report["host_frame_descriptors_received"] = getattr(self.source, "receive_count", None)
         copies = list(getattr(self.source, "copy_times_ms", []))
@@ -1340,11 +1819,25 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="beamic pro 光学实验助手")
     parser.add_argument("--demo", action="store_true", help="使用内存模拟光路")
     parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--localization-interval", type=float, default=1., help="定位启动间隔（秒）；0为连续，预览独立运行")
+    parser.add_argument("--bridge", type=Path, help="启动后连接的本机桥接程序")
+    parser.add_argument("--profile", type=Path, help="与 --bridge 配套的设备配置，未知能力仍只允许预览")
+    parser.add_argument("--preview-exposure-us", type=float, help="明确设置预览曝光并回读；0为设备最小值，不开放定量测量")
+    parser.add_argument("--auto-preview-exposure", action="store_true", help="启用预览曝光50 ms阶梯搜索与未饱和稳定控制，98%%仅参考，不开放定量测量")
     args = parser.parse_args(argv)
     application = QApplication(sys.argv[:1])
     configure_application(application)
-    window = Window(args.data_dir, args.demo)
+    if not 0 <= args.localization_interval <= 60:
+        parser.error("定位间隔须在0到60秒之间")
+    if bool(args.bridge) != bool(args.profile) or (args.demo and args.bridge):
+        parser.error("--bridge 与 --profile 须同时指定，且不能与 --demo 同时使用")
+    if args.preview_exposure_us is not None and (not args.bridge or args.preview_exposure_us < 0):
+        parser.error("预览曝光须与 --bridge 配套，并且不小于0")
+    window = Window(args.data_dir, args.demo, args.localization_interval)
     window.show()
+    if args.bridge:
+        QTimer.singleShot(0, lambda: window.connect_bridge(args.bridge, args.profile, preview_exposure_us=args.preview_exposure_us,
+                                                        auto_preview_exposure=args.auto_preview_exposure))
     return application.exec()
 
 

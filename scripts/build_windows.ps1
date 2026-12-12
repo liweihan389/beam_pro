@@ -22,13 +22,16 @@ Invoke-Checked $Python @('scripts\package_plugins.py')
 $Separator = ';'
 Invoke-Checked $Python @('-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--windowed', '--name', 'beamic-pro',
     '--add-data', "plugins${Separator}assets\plugins", '--add-data', "build\wheels${Separator}assets\wheels",
-    '--add-data', "bridge\device-profile.example.json${Separator}assets\bridge", 'scripts\launch.py')
+    '--add-data', "bridge\device-profile.example.json${Separator}assets\bridge",
+    '--add-data', "third-party${Separator}assets\third-party", '--copy-metadata', 'laserbeamsize',
+    '--collect-submodules', 'laserbeamsize', 'scripts\launch.py')
 Invoke-Checked $Python @('-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--console', '--name', 'beamic-preflight', 'scripts\preflight_launch.py')
 $Application = Join-Path $Root 'dist\beamic-pro'
 New-Item -ItemType Directory -Force (Join-Path $Application 'bridge') | Out-Null
 Copy-Item 'bridge\bin\Release\net48\*' (Join-Path $Application 'bridge') -Force
 Copy-Item 'dist\beamic-preflight.exe' $Application -Force
 Copy-Item 'README.md' $Application -Force
+Copy-Item 'third-party' $Application -Recurse -Force
 if ($IncludeDocs) { Copy-Item 'docs' $Application -Recurse -Force }
 # Full private CPython supplies venv and ensurepip for the shared plugin environment.
 $Base = (& $Python -c 'import sys; print(sys.base_prefix)').Trim()

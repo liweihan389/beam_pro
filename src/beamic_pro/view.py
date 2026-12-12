@@ -3,16 +3,18 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPen, QPixmap, QTransform
+from PySide6.QtGui import QColor, QImage, QPen, QPixmap, QTransform, qRgb
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
 
 class BeamView(QGraphicsView):
     roi_selected = Signal(object)
     frame_painted = Signal(int)
+    reference_changed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -33,6 +35,9 @@ class BeamView(QGraphicsView):
         self.last_painted_id = -1
         self.auto_circle = True
         self.fixed_fit = None
+        self.fixed_editable = False
+        self.fixed_edited = False
+        self.fixed_drag = None
         self.current_fit = None
         self.plugin_shapes = []
         self.track_center = True
@@ -43,16 +48,22 @@ class BeamView(QGraphicsView):
         self.preview_only = False
         self.render_times_ms = deque(maxlen=200)
         self.render_shape = None
+        self.color_table = None
+        self.color_threshold = None
+        self.rendered_frame = None
 
     def set_image(self, frame, fit=None):
-        started = time.monotonic()
+        if self.rendered_frame is frame:
+            return  # Fit overlays must not recolor the same numeric frame twice.
+        started = time.perf_counter()
         fit = fit if fit is not None else self.current_fit
         self.preview_only = frame.full_scale is None
         h, w = frame.shape
         # Sample for the display only. Scene coordinates always remain original pixels.
-        maximum = max(640, min(1600, self.viewport().width() * 2))
+        maximum = max(480, min(800, self.viewport().width()))
         stride = max(1, math.ceil(w / maximum))
         pixels = frame.pixels[::stride, ::stride]
+        threshold = fit.boundary_fraction if fit else .135
         if fit and fit.amplitude > 0 and fit.frame_id == frame.frame_id:
             yy, xx = np.ogrid[:h:stride, :w:stride]
             background = (fit.background_origin if fit.background_origin is not None else fit.background)
@@ -61,31 +72,41 @@ class BeamView(QGraphicsView):
             threshold = fit.boundary_fraction
         elif frame.full_scale is None:
             # Display normalization is not a saturation or intensity calibration.
-            low, high = float(np.percentile(pixels, 20)), float(pixels.max())
-            normalized = np.clip((pixels - low) / max(high - low, 1e-12), 0, 1)
-            threshold = .135
+            statistics_stride = max(1,math.ceil(math.sqrt(pixels.size/4096)))
+            low = float(np.percentile(pixels[::statistics_stride,::statistics_stride],20))
+            high = float(pixels.max())
+            normalized = np.subtract(pixels,low,dtype=np.float32)
+            normalized /= max(high-low,1e-12)
+            np.clip(normalized,0,1,out=normalized)
         else:
             normalized = np.clip(pixels / frame.full_scale, 0, 1)
-            threshold = .135
         # Blue begins at the selected relative intensity, independent of exposure.
-        levels = [0., threshold * .3, threshold * .8, threshold,
-                  threshold + .18 * (1 - threshold), threshold + .45 * (1 - threshold),
-                  threshold + .75 * (1 - threshold), 1.]
-        palette = np.array([[8, 10, 32], [55, 15, 95], [170, 30, 145], [25, 65, 215],
-                            [20, 190, 220], [90, 210, 70], [255, 195, 25], [255, 255, 255]])
-        rgb = np.stack([np.interp(normalized, levels, palette[:, channel]) for channel in range(3)], axis=-1)
-        rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
-        rh, rw = rgb.shape[:2]
+        if self.color_threshold != threshold:
+            levels = [0., threshold * .3, threshold * .8, threshold,
+                      threshold + .18 * (1 - threshold), threshold + .45 * (1 - threshold),
+                      threshold + .75 * (1 - threshold), 1.]
+            palette = np.array([[8, 10, 32], [55, 15, 95], [170, 30, 145], [25, 65, 215],
+                                [20, 190, 220], [90, 210, 70], [255, 195, 25], [255, 255, 255]])
+            colors = np.stack([np.interp(np.linspace(0, 1, 256), levels, palette[:, channel])
+                               for channel in range(3)], axis=-1).astype(np.uint8)
+            self.color_table = [qRgb(int(r),int(g),int(b)) for r,g,b in colors]
+            self.color_threshold = threshold
+        # Quantization is display-only; original pixels remain untouched for analysis.
+        normalized *= 255
+        indices = normalized.astype(np.uint8)
+        rh, rw = indices.shape
         self.render_shape = (rh, rw)
-        image = QImage(rgb.data, rw, rh, rgb.strides[0], QImage.Format.Format_RGB888).copy()
+        image = QImage(indices.data, rw, rh, indices.strides[0], QImage.Format.Format_Indexed8).copy()
+        image.setColorTable(self.color_table)
         self.image_item.setPixmap(QPixmap.fromImage(image))
         self.image_item.setTransform(QTransform.fromScale(stride, stride))
         self.displayed_frame_id = frame.frame_id
+        self.rendered_frame = frame
         if self.dimensions != (w, h):
             self.dimensions = (w, h)
             self.setSceneRect(QRectF(0, 0, w, h))
             self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-        self.render_times_ms.append((time.monotonic() - started) * 1000)
+        self.render_times_ms.append((time.perf_counter() - started) * 1000)
 
     def set_fit_freshness(self, current, age_s, failed=False):
         self.fit_current = bool(current and age_s <= 2)
@@ -120,12 +141,19 @@ class BeamView(QGraphicsView):
                     item = self.scene().addLine(*segment, stroke)
                     item.setData(0, role)
                     self.items.append(item)
-        live_valid = bool(self.fit_current and fit and fit.valid and fit.radius_minor > 0 and np.isfinite(fit.center).all())
+        # Analysis and display have independent cadences. A fixed-reference
+        # comparison may show the latest valid centre with its age explicitly
+        # marked; this does not certify a same-frame or formal measurement.
+        recent_reference = bool(self.fixed_fit is not None and not self.fit_failed and self.fit_age_s <= 2)
+        live_valid = bool((self.fit_current or recent_reference) and fit and fit.valid
+                          and fit.radius_minor > 0 and np.isfinite(fit.center).all())
         circle_fit = self.fixed_fit or fit
         if self.auto_circle and self.fixed_fit and self.connect_centers and live_valid:
             reference_x, reference_y = self.fixed_fit.boundary_center
             pen = QPen(QColor("#ffcc6e"), 1.4)
             pen.setCosmetic(True)
+            if not self.fit_current:
+                pen.setStyle(Qt.PenStyle.DashLine)
             item = self.scene().addLine(reference_x, reference_y, fit.center_x, fit.center_y, pen)
             item.setData(0, "center_link")
             self.items.append(item)
@@ -144,15 +172,29 @@ class BeamView(QGraphicsView):
                 text.setData(0, "stale_fit")
                 self.items.append(text)
             if self.fixed_fit:
-                text = self.scene().addText("固定参考圈")
+                text = self.scene().addText("手动参考圈" if self.fixed_edited else "固定参考圈")
                 text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 text.setDefaultTextColor(QColor("#d5b4ff"))
                 text.setPos(x + circle_fit.radius_major + 5, y)
                 self.items.append(text)
+                if self.fixed_editable:
+                    handle = self.scene().addRect(-4, -4, 8, 8, QPen(QColor("#d5b4ff")), QColor("#d5b4ff"))
+                    handle.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+                    handle.setPos(x + circle_fit.radius_major * math.cos(circle_fit.angle_rad),
+                                  y + circle_fit.radius_major * math.sin(circle_fit.angle_rad))
+                    handle.setData(0, "reference_resize_handle")
+                    self.items.append(handle)
         if live_valid and (self.fixed_fit is None or self.track_center):
             # With an unfixed circle, coincident centers need only one marker.
             if self.fixed_fit is not None or not self.auto_circle or np.linalg.norm(fit.center - fit.boundary_center) > .1:
                 cross(fit.center_x, fit.center_y, "#f4fafc", "live_center", diagonal=True)
+        if live_valid and self.fixed_fit and not self.fit_current and (self.track_center or self.connect_centers):
+            text = self.scene().addText(f"最新定位 · 距收帧 {self.fit_age_s:.2f} s")
+            text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            text.setDefaultTextColor(QColor("#ffcc6e"))
+            text.setPos(fit.center_x + 8, fit.center_y + 8)
+            text.setData(0, "recent_center_age")
+            self.items.append(text)
         for shape in shapes or []:
             try:
                 if shape["kind"] == "horizontal_line":
@@ -204,10 +246,14 @@ class BeamView(QGraphicsView):
         self.auto_circle = bool(enabled)
         if not enabled:
             self.fixed_fit = None
+            self.fixed_editable = self.fixed_edited = False
+            self.fixed_drag = None
             self.track_center, self.connect_centers = True, False
         self.overlays(self.current_fit, self.plugin_shapes)
 
     def toggle_fixed_circle(self):
+        self.fixed_editable = self.fixed_edited = False
+        self.fixed_drag = None
         if self.fixed_fit is not None:
             self.fixed_fit = None
         elif self.auto_circle and self.fit_age_s <= 2 and not self.fit_failed and self.current_fit and self.current_fit.valid:
@@ -217,6 +263,8 @@ class BeamView(QGraphicsView):
 
     def clear_fixed_circle(self):
         self.fixed_fit = None
+        self.fixed_editable = self.fixed_edited = False
+        self.fixed_drag = None
         self.track_center, self.connect_centers = True, False
         self.overlays(self.current_fit, self.plugin_shapes)
 
@@ -227,9 +275,46 @@ class BeamView(QGraphicsView):
 
     def enable_selection(self, checked):
         self.selecting = checked
+        if checked:
+            self.set_fixed_editable(False)
         self.setDragMode(QGraphicsView.DragMode.NoDrag if checked else QGraphicsView.DragMode.ScrollHandDrag)
 
+    def set_fixed_editable(self, enabled):
+        self.fixed_editable = bool(enabled and self.fixed_fit is not None and self.auto_circle and not self.selecting)
+        self.fixed_drag = None
+        self.overlays(self.current_fit, self.plugin_shapes)
+        self.reference_changed.emit()
+
+    @staticmethod
+    def reference_radius(fit, point):
+        x, y = fit.boundary_center
+        dx, dy = point.x() - x, point.y() - y
+        c, s = math.cos(fit.angle_rad), math.sin(fit.angle_rad)
+        return math.hypot((c * dx + s * dy) / fit.radius_major,
+                          (-s * dx + c * dy) / fit.radius_minor)
+
+    def edit_reference(self, fit, *, dx=0., dy=0., factor=1.):
+        # A detached visual reference. Never mutate current_fit or measurements.
+        factor = max(2. / fit.radius_minor, min(factor, 2 * max(self.sceneRect().width(), self.sceneRect().height(), 1) / fit.radius_major))
+        self.fixed_fit = replace(fit, center_x=fit.center_x + dx, center_y=fit.center_y + dy,
+            boundary_center_x=fit.boundary_center[0] + dx, boundary_center_y=fit.boundary_center[1] + dy,
+            area_center_x=None if fit.area_center_x is None else fit.area_center_x + dx,
+            area_center_y=None if fit.area_center_y is None else fit.area_center_y + dy,
+            radius_major=fit.radius_major * factor, radius_minor=fit.radius_minor * factor)
+        self.fixed_edited = True
+        self.overlays(self.current_fit, self.plugin_shapes)
+        self.reference_changed.emit()
+
     def mousePressEvent(self, event):
+        if self.fixed_editable and self.fixed_fit and event.button() == Qt.MouseButton.LeftButton:
+            point = self.mapToScene(event.position().toPoint())
+            radius = self.reference_radius(self.fixed_fit, point)
+            screen_radius = self.fixed_fit.radius_minor * self.transform().m11()
+            edge = abs(radius - 1) * screen_radius <= min(10., .3 * screen_radius)
+            if edge or radius < 1:
+                self.fixed_drag = ("resize" if edge else "move", point, self.fixed_fit, max(radius, .01))
+                event.accept()
+                return
         if self.selecting and event.button() == Qt.MouseButton.LeftButton:
             self.start_point = self.mapToScene(event.position().toPoint())
             self.rectangle = self.scene().addRect(QRectF(self.start_point, self.start_point), QPen(QColor("#8bb9ff")))
@@ -237,13 +322,28 @@ class BeamView(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self.start_point is not None:
+        if self.fixed_drag is not None:
+            mode, start, fit, radius = self.fixed_drag
+            point = self.mapToScene(event.position().toPoint())
+            if mode == "move":
+                x, y = fit.boundary_center
+                dx = min(self.sceneRect().right() - x, max(self.sceneRect().left() - x, point.x() - start.x()))
+                dy = min(self.sceneRect().bottom() - y, max(self.sceneRect().top() - y, point.y() - start.y()))
+                self.edit_reference(fit, dx=dx, dy=dy)
+            else:
+                self.edit_reference(fit, factor=self.reference_radius(fit, point) / radius)
+            event.accept()
+        elif self.start_point is not None:
             self.rectangle.setRect(QRectF(self.start_point, self.mapToScene(event.position().toPoint())).normalized())
         else:
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if self.start_point is not None:
+        if self.fixed_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.mouseMoveEvent(event)
+            self.fixed_drag = None
+            event.accept()
+        elif self.start_point is not None:
             rect = self.rectangle.rect().intersected(self.sceneRect())
             self.scene().removeItem(self.rectangle)
             self.rectangle = None
@@ -255,6 +355,12 @@ class BeamView(QGraphicsView):
             super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
+        if self.fixed_editable and self.fixed_fit and not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            steps = event.angleDelta().y() / 120
+            if steps:
+                self.edit_reference(self.fixed_fit, factor=1.1 ** max(-10, min(10, steps)))
+            event.accept()
+            return
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
         scale = self.transform().m11() * factor
         if 0.05 < scale < 100:
