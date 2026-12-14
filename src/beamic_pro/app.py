@@ -279,7 +279,8 @@ class Window(QMainWindow):
         self.auto_circle.setChecked(True)
         self.auto_circle.toggled.connect(self.change_auto_circle)
         circle_controls.addWidget(self.auto_circle)
-        self.fixed_circle_button = QPushButton("固定圈")
+        self.fixed_circle_button = QPushButton("光圈已跟随")
+        self.fixed_circle_button.setToolTip("空格或点击：固定当前光圈／恢复跟随。长按空格只切换一次；输入框、列表及下拉框内保留原有键盘用途。没有有效新定位时不能新固定光圈。")
         self.fixed_circle_button.setEnabled(False)
         self.fixed_circle_button.clicked.connect(self.toggle_fixed_circle)
         circle_controls.addWidget(self.fixed_circle_button)
@@ -1230,7 +1231,7 @@ class Window(QMainWindow):
             else:
                 self.circle_note.setText("拟合圈标出所选相对强度的边界及中心，颜色不代替拟合边界。\n"
                                          "圈默认标出中心；实际定位和测量持续更新。")
-        self.fixed_circle_button.setText("解除固定" if fixed else "固定圈")
+        self.fixed_circle_button.setText("光圈已固定" if fixed else "光圈已跟随")
         self.fixed_circle_button.setEnabled(self.auto_circle.isChecked() and
                                             (fixed or bool(self.view.current_fit and self.view.current_fit.valid
                                                            and self.view.fit_age_s <= 2 and not self.view.fit_failed)))
@@ -1415,14 +1416,26 @@ class Window(QMainWindow):
         self.exposure_label.setText(prefix + reason)
 
     def eventFilter(self, watched, event):
-        if (event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down)
-                and not event.modifiers() and isinstance(watched, QWidget)
-                and watched.window() is self and not self.exposure.enabled):
-            focus = QApplication.focusWidget()
+        if (event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
+                and not event.modifiers() and isinstance(watched, QWidget) and watched.window() is self):
+            space = event.key() == Qt.Key.Key_Space
+            exposure_key = (event.type() == QEvent.Type.KeyPress
+                            and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and not self.exposure.enabled)
+            if not (space or exposure_key):
+                return super().eventFilter(watched, event)
+            focus = QApplication.focusWidget() or watched
             while focus is not None and focus is not self:
                 if isinstance(focus, (QAbstractSpinBox, QLineEdit, QComboBox, QAbstractItemView, QPlainTextEdit, QTextEdit)):
                     return super().eventFilter(watched, event)
                 focus = focus.parentWidget()
+            if space:
+                # Consume release as well, so a focused button or checkbox does
+                # not also activate. Holding Space must not flip the state back.
+                if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                    self.update_circle_button()
+                    if self.fixed_circle_button.isEnabled():
+                        self.toggle_fixed_circle()
+                return True
             self.adjust_exposure(1 if event.key() == Qt.Key.Key_Up else -1)
             return True
         return super().eventFilter(watched, event)

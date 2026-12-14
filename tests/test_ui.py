@@ -48,7 +48,7 @@ def test_fixed_reference_does_not_freeze_measurement_or_plugin_targets(applicati
         window.fixed_circle_button.click()
         fixed = window.view.fixed_fit
         assert fixed is start
-        assert window.fixed_circle_button.text() == "解除固定"
+        assert window.fixed_circle_button.text() == "光圈已固定"
         assert window.fixed_options.isVisible()
         assert window.track_center_input.isChecked()
         assert not window.connect_centers_input.isChecked()
