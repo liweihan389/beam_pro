@@ -10,6 +10,8 @@ from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPen, QPixmap, QTransform, qRgb
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
+from .display import display_indices, display_levels
+
 
 class BeamView(QGraphicsView):
     roi_selected = Signal(object)
@@ -51,36 +53,34 @@ class BeamView(QGraphicsView):
         self.color_table = None
         self.color_threshold = None
         self.rendered_frame = None
+        self.display_mode = "fixed"
+        self.display_levels = None
+
+    def set_display_mode(self, mode):
+        if mode not in ("fixed", "auto"):
+            raise ValueError("Unknown display mode")
+        if mode != self.display_mode:
+            self.display_mode = mode
+            frame = self.rendered_frame
+            self.rendered_frame = None
+            self.display_levels = None
+            if frame is not None:
+                self.set_image(frame)
 
     def set_image(self, frame, fit=None):
         if self.rendered_frame is frame:
             return  # Fit overlays must not recolor the same numeric frame twice.
         started = time.perf_counter()
-        fit = fit if fit is not None else self.current_fit
         self.preview_only = frame.full_scale is None
         h, w = frame.shape
         # Sample for the display only. Scene coordinates always remain original pixels.
         maximum = max(480, min(800, self.viewport().width()))
         stride = max(1, math.ceil(w / maximum))
         pixels = frame.pixels[::stride, ::stride]
-        threshold = fit.boundary_fraction if fit else .135
-        if fit and fit.amplitude > 0 and fit.frame_id == frame.frame_id:
-            yy, xx = np.ogrid[:h:stride, :w:stride]
-            background = (fit.background_origin if fit.background_origin is not None else fit.background)
-            background = background + fit.background_slope_x * xx + fit.background_slope_y * yy
-            normalized = np.clip((pixels - background) / fit.amplitude, 0, 1)
-            threshold = fit.boundary_fraction
-        elif frame.full_scale is None:
-            # Display normalization is not a saturation or intensity calibration.
-            statistics_stride = max(1,math.ceil(math.sqrt(pixels.size/4096)))
-            low = float(np.percentile(pixels[::statistics_stride,::statistics_stride],20))
-            high = float(pixels.max())
-            normalized = np.subtract(pixels,low,dtype=np.float32)
-            normalized /= max(high-low,1e-12)
-            np.clip(normalized,0,1,out=normalized)
-        else:
-            normalized = np.clip(pixels / frame.full_scale, 0, 1)
-        # Blue begins at the selected relative intensity, independent of exposure.
+        self.display_levels = display_levels(frame, pixels, self.display_mode)
+        indices = display_indices(pixels, self.display_levels)
+        # Palette positions describe display intensity, never a fitted boundary.
+        threshold = .135
         if self.color_threshold != threshold:
             levels = [0., threshold * .3, threshold * .8, threshold,
                       threshold + .18 * (1 - threshold), threshold + .45 * (1 - threshold),
@@ -92,8 +92,6 @@ class BeamView(QGraphicsView):
             self.color_table = [qRgb(int(r),int(g),int(b)) for r,g,b in colors]
             self.color_threshold = threshold
         # Quantization is display-only; original pixels remain untouched for analysis.
-        normalized *= 255
-        indices = normalized.astype(np.uint8)
         rh, rw = indices.shape
         self.render_shape = (rh, rw)
         image = QImage(indices.data, rw, rh, indices.strides[0], QImage.Format.Format_Indexed8).copy()

@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
 from .bridge_client import BridgeClient
 from .camera_settings import CameraSettings
 from .diagnostics import DiagnosticRecorder
+from .display import DisplaySettings
 from .exposure import ExposureController
 from .manual_exposure import adjust_manual_exposure, format_exposure
 from .fitting import FitSettings, fit_beam
@@ -59,6 +60,7 @@ from .plugin_panel import PluginPanel
 from .plugin_runtime import PluginProcess
 from .plugin_store import PluginStore
 from .preview import PreviewFrame
+from .radius_readout import RadiusReadout, RadiusSettings, radius_readout, radius_text
 from .simulator import Simulator
 from .stream import AdaptiveRate, Latest, RateMeter, SharedPublisher
 from .view import BeamView
@@ -92,6 +94,11 @@ class Window(QMainWindow):
         self.settings_path = root / "spot-settings.json"
         self.camera_settings_path = root / "camera-settings.json"
         self.camera_settings = CameraSettings.load(self.camera_settings_path)
+        self.display_settings_path = root / "display-settings.json"
+        self.display_settings = DisplaySettings.load(self.display_settings_path)
+        self.radius_settings_path = root / "radius-settings.json"
+        self.radius_settings = RadiusSettings.load(self.radius_settings_path)
+        self.radius_readout = RadiusReadout()
         self.format_switching = False
         self.applied_camera_format = None
         self.format_supported = None
@@ -131,6 +138,7 @@ class Window(QMainWindow):
         self.latencies = deque(maxlen=200)
         self.callback_display_latencies = deque(maxlen=200)
         self.last_frame = self.last_fit = None
+        self.last_fit_frame = None
         self.last_frame_ns = 0
         self.last_fit_ns = 0
         self.last_good_fit = None
@@ -257,6 +265,7 @@ class Window(QMainWindow):
         outer.addLayout(exposure_row)
         splitter = QSplitter()
         self.view = BeamView()
+        self.view.set_display_mode(self.display_settings.mode)
         self.view.roi_selected.connect(self.select_roi)
         self.view.frame_painted.connect(self.painted)
         self.view.reference_changed.connect(self.update_circle_button)
@@ -293,14 +302,45 @@ class Window(QMainWindow):
         self.connect_centers_input.toggled.connect(self.change_fixed_display)
         circle_row.addWidget(self.fixed_options)
         self.fixed_options.hide()
-        self.circle_note = QLabel("蓝色外缘对应所选相对强度；白色表示显示峰值，饱和状态以提示为准。\n圈默认标出中心；实际定位和测量持续更新。")
+        self.circle_note = QLabel("拟合圈标出边界及中心，颜色不代替拟合边界。\n实际定位和测量持续更新。")
         self.circle_note.setWordWrap(True)
         circle_row.addWidget(self.circle_note, 1)
         image_layout.addLayout(circle_row)
+        self.display_note = QLabel()
+        self.display_note.setWordWrap(True)
+        self.update_display_status()
+        image_layout.addWidget(self.display_note)
         image_layout.addWidget(self.view, 1)
-        self.fit_label = QLabel("强度伪彩色显示；颜色不代表实际波长。滚轮缩放，拖动平移。")
+        self.radius_group = QGroupBox("束腰半径（μm）")
+        radius_layout = QVBoxLayout(self.radius_group)
+        radius_row = QHBoxLayout()
+        radius_row.addWidget(QLabel("模式"))
+        self.radius_mode_input = QComboBox()
+        self.radius_mode_input.addItem("LG 模式", "lg")
+        self.radius_mode_input.addItem("高斯 LG(0,0)", "gaussian")
+        self.radius_mode_input.setCurrentIndex(0 if self.radius_settings.mode == "lg" else 1)
+        radius_row.addWidget(self.radius_mode_input)
+        radius_row.addWidget(QLabel("拓扑荷 l"))
+        self.lg_order_input = QSpinBox()
+        self.lg_order_input.setRange(-1000, 1000)
+        self.lg_order_input.setKeyboardTracking(False)
+        self.lg_order_input.setValue(self.radius_settings.azimuthal_order)
+        self.lg_order_input.setToolTip("手动输入LG拓扑荷整数l；正负号不改变强度半径。程序不自动识别横模。")
+        radius_row.addWidget(self.lg_order_input)
+        radius_row.addWidget(QLabel("径向阶 p"))
+        self.lg_radial_input = QSpinBox()
+        self.lg_radial_input.setRange(0, 1000)
+        self.lg_radial_input.setKeyboardTracking(False)
+        self.lg_radial_input.setValue(self.radius_settings.radial_order)
+        self.lg_radial_input.setToolTip("默认p=0；有径向节点的LG模式请填写对应的非负整数p。")
+        radius_row.addWidget(self.lg_radial_input)
+        radius_row.addStretch()
+        radius_layout.addLayout(radius_row)
+        self.fit_label = QLabel("等待有效二阶矩定位；在束腰面时w为束腰半径w₀。")
         self.fit_label.setWordWrap(True)
-        image_layout.addWidget(self.fit_label)
+        self.fit_label.setToolTip("按指定纯LG模式计算：w=(D4σ直径/2)×采集像元间距÷成像倍率÷√(2p+|l|+1)。主值是长短轴w的平方平均根；不是亮环峰值半径。CCD不在束腰面时只表示当前面的w(z)，不能由单帧确定最小束腰。像元预设不是标定，正式测量验证条件保持有效。")
+        radius_layout.addWidget(self.fit_label)
+        image_layout.addWidget(self.radius_group)
         self.metrics_label = QLabel("新帧 0 FPS · 有效拟合 0 FPS · 显示 0 FPS")
         self.metrics_label.setWordWrap(True)
         image_layout.addWidget(self.metrics_label)
@@ -417,6 +457,32 @@ class Window(QMainWindow):
         self.tabs.addTab(library, "插件库")
         settings_panel = QWidget()
         settings_layout = QFormLayout(settings_panel)
+        self.display_mode_input = QComboBox()
+        self.display_mode_input.addItem("固定量程 · 饱和参考为白（默认）", "fixed")
+        self.display_mode_input.addItem("自动拉伸 · 查看弱光斑", "auto")
+        self.display_mode_input.setCurrentIndex(0 if self.display_settings.mode == "fixed" else 1)
+        self.display_mode_input.setToolTip("固定量程：黑点为0，达到设备量程或预览饱和参考值才显示白色，降低曝光时画面随之变暗。缺少参考值时会提示，需手动选择自动拉伸。自动拉伸以当前显示峰值为白色，也会放大弱信号和背景噪声。只改变显示，拟合圈及曝光判断仍使用原始数据。设置自动保存。")
+        self.display_mode_input.currentIndexChanged.connect(self.change_display_mode)
+        settings_layout.addRow("图像显色", self.display_mode_input)
+        self.pixel_preset_input = QComboBox()
+        self.pixel_preset_input.addItem("自动识别当前相机", "auto")
+        self.pixel_preset_input.addItem("SP932U · 原生像元3.45 μm", "SP932U")
+        self.pixel_preset_input.setCurrentIndex(0 if self.radius_settings.pixel_preset == "auto" else 1)
+        self.pixel_preset_input.setToolTip("SP932U的原生像元预存为3.45 μm。2×2采集像元为6.90 μm；已有帧像元参数时优先使用，不重复乘分箱倍率。只用于尺寸显示，不证明像元或倍率已经标定。")
+        settings_layout.addRow("像元预设", self.pixel_preset_input)
+        self.radius_magnification_input = QDoubleSpinBox()
+        self.radius_magnification_input.setRange(.0001, 10000)
+        self.radius_magnification_input.setDecimals(4)
+        self.radius_magnification_input.setValue(self.radius_settings.magnification)
+        self.radius_magnification_input.setKeyboardTracking(False)
+        self.radius_magnification_input.setSuffix(" ×")
+        self.radius_magnification_input.setToolTip("像面／物面的线性成像倍率，默认1；物面半径等于相机面半径除以此值。")
+        settings_layout.addRow("成像倍率", self.radius_magnification_input)
+        for control in (self.radius_mode_input, self.pixel_preset_input):
+            control.currentIndexChanged.connect(self.change_radius_settings)
+        for control in (self.lg_order_input, self.lg_radial_input, self.radius_magnification_input):
+            control.valueChanged.connect(self.change_radius_settings)
+        self.update_radius_controls()
         self.full_frame_measurement_input = QCheckBox("测量时使用全幅（默认关闭）")
         self.full_frame_measurement_input.setChecked(self.camera_settings.measurement_full_frame)
         self.full_frame_measurement_input.setToolTip("关闭：预览和测量都使用保留完整视野的2×2 binning。开启：测量模式使用全幅，找光模式仍用2×2。切换格式会暂停预览并清空旧框选和测量；全幅速度可能较低。")
@@ -558,6 +624,7 @@ class Window(QMainWindow):
         self.frames.clear()
         self.jobs.clear()
         self.last_frame = self.last_fit = None
+        self.last_fit_frame = None
         self.view.current_fit = None
         self.release_fixed_circle()
         self.capture = None
@@ -591,6 +658,7 @@ class Window(QMainWindow):
         self.callback_display_latencies.clear()
         self.capabilities = {}
         self.update_exposure_controls()
+        self.refresh_radius_readout()
         self.reset_interactive("相机来源已改变，请重新测量")
         return self.source_generation
 
@@ -973,6 +1041,7 @@ class Window(QMainWindow):
         self.last_frame_ns = time.monotonic_ns()
         self.received_rate.add(frame.frame_id)
         self.view.set_image(frame)
+        self.update_display_status()
         if self.last_fit:
             reference_ns = self.last_good_fit_ns if not self.last_fit.valid and self.last_good_fit else self.last_fit_ns
             age = max(0, (time.monotonic_ns() - reference_ns) / 1e9)
@@ -1013,6 +1082,7 @@ class Window(QMainWindow):
             self.capture_label.setText("已读取数值图像；定位圈仅供预览，曝光与量程验证后开放测量")
         self.refresh_exposure_status()
         self.update_exposure_controls()
+        self.refresh_radius_readout()
 
     def painted(self, identity):
         if self.last_frame and identity == self.last_frame.frame_id:
@@ -1043,6 +1113,7 @@ class Window(QMainWindow):
         if self.last_fit and fit.frame_id <= self.last_fit.frame_id:
             return
         self.last_fit, self.last_fit_ns = fit, frame.received_ns
+        self.last_fit_frame = frame
         self.fit_times_ms.append(elapsed * 1000)
         if len(result) > 5:
             self.localization_diagnostics.append({"frame_id": frame.frame_id, **result[5]})
@@ -1069,18 +1140,7 @@ class Window(QMainWindow):
         self.update_circle_button()
         if self.last_frame and frame.frame_id == self.last_frame.frame_id:
             self.view.set_image(frame, fit)
-        if fit.radius_minor > 0:
-            if fit.boundary_kind == 'second_moment_d4sigma':
-                self.fit_label.setText(f"laserbeamsize 强度质心 ({fit.center_x:.2f}, {fit.center_y:.2f}) px · "
-                                       f"D4σ长／短轴直径 {2*fit.radius_major:.2f} / {2*fit.radius_minor:.2f} px · {fit.reason}")
-            else:
-                mode = "边界拟合中心" if fit.center_mode == "boundary" else "面积中心"
-                self.fit_label.setText(f"{mode} ({fit.center_x:.2f}, {fit.center_y:.2f}) px · "
-                                   f"{fit.boundary_fraction:.1%} 边界半轴 {fit.radius_major:.2f} / {fit.radius_minor:.2f} px · {fit.reason}\n"
-                                   f"边界中心 ({fit.boundary_center[0]:.2f}, {fit.boundary_center[1]:.2f}) · "
-                                       f"面积中心 ({fit.area_center_x:.2f}, {fit.area_center_y:.2f}) px")
-        else:
-            self.fit_label.setText(fit.reason)
+        self.refresh_radius_readout()
         if self.capture:
             try:
                 measurement = self.capture.add(frame, fit, stable)
@@ -1115,6 +1175,7 @@ class Window(QMainWindow):
     def update_status(self):
         self.update_exposure_controls()
         self.refresh_exposure_status()
+        self.refresh_radius_readout()
         latency = float(np.percentile(self.latencies, 95)) if self.latencies else 0
         label = "预览快照（来源未验证）" if isinstance(self.last_frame, PreviewFrame) else "测量快照"
         self.metrics_label.setText(f"{label} {self.received_rate.fps:.1f} FPS · 定位 {self.processed_rate.fps:.2f} Hz · 有效拟合 {self.fit_rate.fps:.1f} FPS · "
@@ -1167,7 +1228,7 @@ class Window(QMainWindow):
                 self.circle_note.setText("光圈表示D4σ二阶矩椭圆，十字表示强度质心；仅高斯光斑时等效于1/e²边界。\n"
                                          "饱和状态以提示为准；实际定位和测量持续更新。")
             else:
-                self.circle_note.setText("蓝色外缘对应所选相对强度；白色表示显示峰值，饱和状态以提示为准。\n"
+                self.circle_note.setText("拟合圈标出所选相对强度的边界及中心，颜色不代替拟合边界。\n"
                                          "圈默认标出中心；实际定位和测量持续更新。")
         self.fixed_circle_button.setText("解除固定" if fixed else "固定圈")
         self.fixed_circle_button.setEnabled(self.auto_circle.isChecked() and
@@ -1232,6 +1293,57 @@ class Window(QMainWindow):
         for widget in (self.center_input, self.boundary_input, self.exact_boundary_button,
                        self.adaptive_input, self.sampling_hysteresis_input):
             widget.setEnabled(geometric)
+
+    def update_display_status(self):
+        levels = self.view.display_levels
+        text = levels.note if levels is not None else (
+            "固定量程 · 达到饱和参考显示白色；等待图像。" if self.display_settings.mode == "fixed"
+            else "自动拉伸 · 白色=当前显示峰值；等待图像。")
+        if self.display_note.text() != text:
+            self.display_note.setText(text)
+
+    def update_radius_controls(self):
+        enabled = self.radius_settings.mode == "lg"
+        self.lg_order_input.setEnabled(enabled)
+        self.lg_radial_input.setEnabled(enabled)
+
+    def change_radius_settings(self, *_):
+        self.radius_settings = RadiusSettings(
+            self.radius_mode_input.currentData(), self.lg_order_input.value(), self.lg_radial_input.value(),
+            self.pixel_preset_input.currentData(), self.radius_magnification_input.value())
+        self.update_radius_controls()
+        self.refresh_radius_readout()
+        try:
+            self.radius_settings.save(self.radius_settings_path)
+        except OSError as error:
+            self.log_message("半径显示设置保存失败：" + str(error))
+
+    def refresh_radius_readout(self):
+        frame, fit = self.last_fit_frame, self.last_fit
+        current = self.last_frame
+        if frame is None or fit is None:
+            result = RadiusReadout()
+        elif self.pending_exposure or self.exposure.pending_us is not None:
+            result = RadiusReadout(reason="曝光切换中，等待新定位")
+        elif (current is None or frame.coordinate_key != current.coordinate_key
+              or frame.exposure_epoch != current.exposure_epoch
+              or frame.metadata.get("control_generation", 0) < self.last_control_generation):
+            result = RadiusReadout(reason="采集条件已改变，等待新定位")
+        elif time.monotonic_ns() - frame.received_ns > 2_000_000_000:
+            result = RadiusReadout(reason="定位已超过2秒，等待新定位")
+        else:
+            result = radius_readout(frame, fit, self.radius_settings, self.capabilities.get("source", ""))
+        self.radius_readout = result
+        self.fit_label.setText(radius_text(result, self.radius_settings))
+
+    def change_display_mode(self, *_):
+        self.display_settings = DisplaySettings(self.display_mode_input.currentData())
+        self.view.set_display_mode(self.display_settings.mode)
+        self.update_display_status()
+        try:
+            self.display_settings.save(self.display_settings_path)
+        except OSError as error:
+            self.log_message("显色设置保存失败：" + str(error))
 
     def change_rate(self, value):
         self.rate.configure(value)
@@ -1346,9 +1458,11 @@ class Window(QMainWindow):
     def invalidate_live_fit(self):
         self.jobs.clear()
         self.last_fit = self.last_good_fit = None
+        self.last_fit_frame = None
         self.last_fit_ns = self.last_good_fit_ns = self.last_stable_fit_ns = 0
         self.view.overlays(None, [shape for shapes in self.overlays.values() for shape in shapes])
         self.view.set_fit_freshness(False, 3)
+        self.refresh_radius_readout()
 
     def measurement_mode(self):
         self.mode.blockSignals(True)
@@ -1730,6 +1844,11 @@ class Window(QMainWindow):
                                      "boundary_fraction": math.exp(-2) if moment else self.fit_settings.boundary_fraction,
                                      "boundary_kind": 'second_moment_d4sigma' if moment else 'relative_intensity'}
         report["auto_exposure"] = self.exposure.enabled
+        report["radius_display"] = {"settings": vars(self.radius_settings), "result": vars(self.radius_readout),
+                                    "note": "Pure-mode display estimate; w is w0 only at the waist plane. No measurement validation is granted by a pixel preset."}
+        report["display_settings"] = {"mode": self.display_settings.mode,
+                                      "levels": vars(self.view.display_levels) if self.view.display_levels else None,
+                                      "note": "Display only; numerical frames, exposure and fits are unchanged"}
         report["exposure_policy"] = vars(self.exposure.policy)
         report["exposure_state"] = vars(self.exposure.state)
         report["camera_phase"] = self.camera_phase
