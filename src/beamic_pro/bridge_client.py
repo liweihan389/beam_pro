@@ -16,6 +16,24 @@ from .preview import PreviewFrame
 
 
 class BridgeClient:
+    @staticmethod
+    def discover(executable: Path, profile: Path):
+        """Read only the SDK's source list in an isolated, bounded instance."""
+        result = subprocess.run([str(executable), '--profile', str(profile), '--list-sources'],
+                                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                timeout=25, creationflags=subprocess.CREATE_NO_WINDOW)
+        messages = []
+        for line in result.stdout.splitlines():
+            try:
+                messages.append(json.loads(line))
+            except ValueError:
+                continue
+        for message in messages:
+            if message.get('type') == 'sources' and result.returncode == 0:
+                return message
+        errors = [m.get('message', '') for m in messages if m.get('type') == 'error']
+        raise RuntimeError('; '.join(errors) or '相机发现失败，稍后重试')
+
     def __init__(self, executable: Path, profile: Path | None, event_callback):
         if os.name != "nt":
             raise RuntimeError("BeamMic 实机桥接需要 Windows；本机可以运行模拟光路")
@@ -140,7 +158,22 @@ class BridgeClient:
         dtype = np.dtype(descriptor.get("dtype", "<f4"))
         if dtype.kind not in "fiu" or dtype.itemsize not in (1, 2, 4, 8):
             raise ValueError("桥接像素类型无效")
-        pixels = np.ndarray(tuple(descriptor["shape"]), dtype=dtype, buffer=mapping, offset=offset + 8).copy()
+        wire_pixels = np.ndarray(tuple(descriptor["shape"]), dtype=dtype, buffer=mapping, offset=offset + 8)
+        encoding = descriptor.get("wire_encoding", "identity")
+        if encoding == "fixed_point_int32_v1":
+            divisor = descriptor.get("normalization_divisor")
+            if (dtype != np.dtype('<i4') or type(divisor) is not int
+                    or not (divisor == -(1 << 31) or (0 < divisor <= (1 << 30) and divisor & (divisor-1) == 0))):
+                raise ValueError("无效的无损整数图像归一化参数")
+            # Convert directly from the seqlock-protected mapping into owned
+            # float64 storage. No intermediate int32 copy or reduced precision.
+            # A power-of-two reciprocal is exactly representable. Fuse casting
+            # and scaling into one output traversal, retaining signed zero.
+            pixels = np.multiply(wire_pixels, 1.0 / divisor, dtype=np.float64)
+        elif encoding == "identity" and "normalization_divisor" not in descriptor:
+            pixels = wire_pixels.copy()
+        else:
+            raise ValueError("不支持的图像传输编码")
         good = int(header[0]) == expected
         del header
         if not good:
@@ -153,6 +186,8 @@ class BridgeClient:
             del self.copy_times_ms[:-200]
         metadata["metadata"] = {**metadata.get("metadata", {}),
                                 "host_mapping_copy_ms": duration_ms,
+                                "wire_encoding": encoding, "wire_bytes": wire_pixels.nbytes,
+                                "decoded_dtype": pixels.dtype.str,
                                 "transport_received_ns": received_ns}
         callback_ms = metadata["metadata"].get("callback_started_unix_ms")
         host_ms = descriptor.get("_host_received_unix_ms")

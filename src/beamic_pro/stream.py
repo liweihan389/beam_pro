@@ -11,13 +11,31 @@ from beamic_sdk import Frame
 
 class Latest:
     """Bounded mailbox: publishers overwrite stale pending work."""
-    def __init__(self):
+    def __init__(self, notify=None):
         self._value = None
         self._lock = threading.Lock()
+        self._notify = notify
+        self._notification_pending = False
+
+    def set_notify(self, notify):
+        with self._lock:
+            self._notify = notify
+
+    def acknowledge_notification(self):
+        # Acknowledge before consuming: a concurrent publisher can queue one
+        # more wakeup while the receiver is busy, but never one per frame.
+        with self._lock:
+            self._notification_pending = False
 
     def put(self, value):
+        notify = None
         with self._lock:
             self._value = value
+            if self._notify is not None and not self._notification_pending:
+                self._notification_pending = True
+                notify = self._notify
+        if notify is not None:
+            notify()
 
     def take(self):
         with self._lock:

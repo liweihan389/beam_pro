@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
-from scipy import ndimage
-
-from .fitting import _background
-from .localization import block_mean
+from .preview_presence import spot_present
 
 
 @dataclass(frozen=True)
@@ -21,6 +19,12 @@ class ExposurePolicy:
     stable_frames: int = 3
     preview_step_hint_us: float = 10.
     preview_presence_interval_s: float = .25
+    lost_signal_frames: int = 3
+    tracking_search_multiplier: float = 2.
+    saturation_multiplier: float = .5
+    heavy_saturation_multiplier: float = .25
+    heavy_saturation_fraction: float = .01
+    adjustment_target: float = .85
 
 
 @dataclass
@@ -58,6 +62,12 @@ class ExposureController:
         self.preview_bump_up = False
         self.preview_bump_down = False
         self.preview_presence = None
+        self.preview_presence_provider = None
+        self.preview_presence_reset = None
+        self.tracked_exposure_us = None
+        self.missing_frames = 0
+        self.recovery_upper_us = None
+        self.history = deque(maxlen=100)
 
     @property
     def ceiling_us(self):
@@ -92,11 +102,16 @@ class ExposureController:
         self.invalidate(reason)
 
     def reset_scene(self, reason=None):
+        if self.preview_presence_reset is not None:
+            self.preview_presence_reset()
         self.preview_unsafe_us = None
         self.preview_observed_step_us = None
         self.preview_bump_up = False
         self.preview_bump_down = False
         self.preview_presence = None
+        self.tracked_exposure_us = None
+        self.missing_frames = 0
+        self.recovery_upper_us = None
         if reason is not None:
             self.invalidate(reason)
 
@@ -120,7 +135,12 @@ class ExposureController:
         self.preview_bump_down = bool(self.pending_us is not None and self.pending_us < old-.1
                                       and abs(exposure_us-old)<.1)
         difference = abs(exposure_us-old)
-        if difference > .1:
+        requested_difference = abs(self.pending_us-old) if self.pending_us is not None else math.inf
+        # A deliberate 50%/75% change is not evidence of a hardware step.
+        # Infer a local adjustment hint only from an actual small probe; large
+        # changes otherwise make weak signals look "one step below clipping".
+        if (.1 < difference <= 2*self.policy.preview_step_hint_us
+                and requested_difference <= 2*self.policy.preview_step_hint_us):
             self.preview_observed_step_us = min(self.preview_observed_step_us or difference, difference)
         self.acknowledge(exposure_us, epoch)
         self.preview_acknowledged = True
@@ -163,23 +183,29 @@ class ExposureController:
         self.pending_us, self.pending_epoch = requested, epoch+1
         self.preview_acknowledged = False
         self.state.reason = reason
+        self._note('request', current, requested_us=requested)
         return requested
 
+    def _note(self, action, current, **details):
+        self.history.append({'time_s': time.perf_counter(), 'frame_id': self.last_id,
+                             'action': action, 'exposure_us': current,
+                             'peak_fraction': self.state.peak_fraction,
+                             'phase': self.state.phase, 'reason': self.state.reason, **details})
+
+    def _remember_tracking(self, current):
+        if self.state.stable:
+            self.tracked_exposure_us = current
+            self.recovery_upper_us = None
+
     def _spot_present(self, frame, scale):
-        # Coarse detection is spatially supported; a lone hot pixel is not a spot.
-        factor = max(1, 8//int(frame.metadata.get('binning', 1) or 1))
-        if min(frame.shape) < factor*3:
-            factor = 1
-        coarse = block_mean(frame.pixels, factor)
-        background, noise = _background(coarse)
-        signal = ndimage.median_filter(coarse-background, 3)
-        labels, count = ndimage.label(signal > max(8*noise, .005*scale), np.ones((3, 3)))
-        areas = np.bincount(labels.ravel(), minlength=count+1)[1:]
-        return bool(np.any(areas >= 4)), float(np.median(background))
+        return spot_present(frame, scale)
 
     def _presence(self, frame, scale, maximum):
         if not self.state.preview_only:
             return self._spot_present(frame, scale)
+        if self.preview_presence_provider is not None:
+            return self.preview_presence_provider(frame, scale, maximum,
+                                                  self.policy.preview_presence_interval_s, self.state.stable)
         now = time.perf_counter()
         key = (frame.coordinate_key, frame.exposure_epoch, scale,
                frame.metadata.get('exposure_setting_us'), frame.metadata.get('control_generation'))
@@ -207,7 +233,11 @@ class ExposureController:
         if self.state.preview_only and peak > self.policy.upper:
             self.preview_unsafe_us = min(self.preview_unsafe_us or current, current)
         if not self.enabled:
-            present, _ = self._presence(frame, scale, maximum)
+            presence = None if saturated else self._presence(frame, scale, maximum)
+            if not saturated and presence is None:
+                self.invalidate("等待后台光斑检测，保持当前曝光")
+                return None
+            present = presence[0] if presence is not None else False
             if saturated or not present:
                 self.invalidate("自动曝光已关闭；光斑饱和，请手动降低曝光" if saturated else "无信号或信号过弱，暂停测量")
                 return None
@@ -217,39 +247,74 @@ class ExposureController:
             self.state.reason = "自动曝光已关闭 · 当前曝光稳定" if self.state.stable else "自动曝光已关闭 · 等待连续有效帧"
             return None
         if saturated:
+            self.missing_frames = 0
+            self.recovery_upper_us = min(self.recovery_upper_us or current, current)
             self.invalidate("全图最亮点饱和，正在降低曝光")
             self.state.phase = "adjust"
             if current <= self.minimum_us + .001:
                 self.state.reason = "最小曝光仍饱和，请降低入射光强"
                 self.state.phase = "limited"
                 return None
-            requested = self._request(current*.8, current, frame.exposure_epoch,
-                                      "全图最亮点饱和，正在降低曝光", downward=True)
+            clipped_fraction = np.count_nonzero(frame.pixels >= scale*.999)/frame.pixels.size
+            multiplier = (self.policy.heavy_saturation_multiplier
+                          if clipped_fraction >= self.policy.heavy_saturation_fraction
+                          else self.policy.saturation_multiplier)
+            reduced = current*multiplier
+            # If an exposure jump caused clipping, return below the last known
+            # safe setting immediately. A changed scene is checked again on raw
+            # pixels after the unchanged exposure-transition guards.
+            if self.tracked_exposure_us is not None and current > 2*self.tracked_exposure_us:
+                reduced = min(reduced, .8*self.tracked_exposure_us)
+            requested = self._request(reduced, current, frame.exposure_epoch,
+                                      "全图最亮点饱和，快速降低曝光后复核", downward=True)
             if requested is None:
                 requested = self._request(current-self.step_us, current, frame.exposure_epoch,
                                           "全图最亮点饱和，正在降低曝光", downward=True)
             return requested
         # Preview spatial support is rechecked at 4 Hz after settling. Full
         # raster peak and saturation above are still checked on every frame.
-        present, background = self._presence(frame, scale, maximum)
+        presence = self._presence(frame, scale, maximum)
+        if presence is None:
+            self.invalidate("等待后台光斑检测，保持当前曝光")
+            return None
+        present, background = presence
         if not present:
+            self.missing_frames += 1
             self.invalidate("无信号或信号过弱，暂停测量")
             self.state.phase = "search"
             if peak >= self.policy.lower:
                 self.state.reason = "最亮点已接近上限但未检出光斑，请检查坏点或背景"
                 return None
+            if self.tracked_exposure_us is not None and self.missing_frames < self.policy.lost_signal_frames:
+                self.state.reason = "光斑暂时丢失，保持曝光并等待连续帧确认；暂停测量"
+                self._note('hold_missing', current, missing_frames=self.missing_frames)
+                return None
             max_attempts = math.ceil(self.policy.maximum_us/self.policy.search_step_us)
-            if self.dark_attempts < max_attempts and current < self.ceiling_us-.001:
+            # Once tracking was established, gradual reacquisition may need
+            # more steps than the initial 50 ms ladder, but remains bounded by
+            # the same physical/400 ms ceiling.
+            if (self.tracked_exposure_us is not None or self.dark_attempts < max_attempts) and current < self.ceiling_us-.001:
                 next_level = (math.floor((current + self.step_us)/self.policy.search_step_us)+1)*self.policy.search_step_us
+                reason = "未发现光斑，按50 ms阶梯搜索曝光（最高400 ms）"
+                if self.tracked_exposure_us is not None:
+                    next_level = min(next_level, current*self.policy.tracking_search_multiplier)
+                    reason = "持续失跟，限制升曝光幅度重新搜索（最高400 ms）"
+                if self.recovery_upper_us is not None:
+                    next_level = min(next_level, self.recovery_upper_us*.9)
                 requested = self._request(next_level, current, frame.exposure_epoch,
-                                          "未发现光斑，按50 ms阶梯搜索曝光（最高400 ms）")
+                                          reason, downward=True)
                 if requested is not None:
                     self.dark_attempts += 1
                 return requested
             self.state.reason = "已到400 ms/设备曝光上限，仍未发现光斑；暂停测量"
             self.state.phase = "no_signal"
             return None
+        self.missing_frames = 0
         self.dark_attempts = 0
+        # A large real loss of light can invalidate the earlier clipping bound.
+        # Scaling by exposure distinguishes that from our own deliberate cut.
+        if self.recovery_upper_us is not None and peak < .65*current/self.recovery_upper_us:
+            self.recovery_upper_us = None
         if self.state.preview_only and self.preview_unsafe_us is not None:
             unsafe = self.preview_unsafe_us
             # A substantial intensity reduction starts a fresh search. Explicit
@@ -268,6 +333,7 @@ class ExposureController:
                 self.state.phase = 'quantized' if self.state.stable else 'settling'
                 self.state.reason = ('曝光稳定 · 保持较低的未饱和档位，98%仅作参考'
                                      if self.state.stable else '等待连续3帧在未饱和曝光档位稳定')
+                self._remember_tracking(current)
                 return None
         if self.policy.lower <= peak <= self.policy.upper:
             self.state.stable_frames += 1
@@ -275,13 +341,19 @@ class ExposureController:
             self.state.target_reached = self.state.stable and abs(peak-self.policy.target) <= .010000001
             self.state.phase = "stable" if self.state.stable else "settling"
             self.state.reason = "曝光稳定 · 信号充足且未饱和，保持当前档位" if self.state.stable else "等待连续3帧信号充足且未饱和（98%仅参考）"
+            self._remember_tracking(current)
             return None
         self.invalidate("已发现光斑，按参考目标调整曝光，优先保留较低档位")
         self.state.phase = "adjust"
-        ratio = (self.policy.target*scale-background)/max(maximum-background, .001)
+        target = min(self.policy.target, max(self.policy.lower+.01, self.policy.adjustment_target))
+        ratio = (target*scale-background)/max(maximum-background, .001)
         requested = current*min(4., max(.25, ratio))
+        if requested > current and self.tracked_exposure_us is not None:
+            requested = min(requested, current*self.policy.tracking_search_multiplier)
+        if requested > current and self.recovery_upper_us is not None:
+            requested = min(requested, current*2, self.recovery_upper_us*.9)
         return self._request(requested, current, frame.exposure_epoch,
-                             "已发现光斑，按参考目标调整曝光，优先保留较低档位", downward=True)
+                             "已发现光斑，按信号回补曝光并保留饱和余量", downward=True)
 
     def inspect(self, frame, selection=None):
         """Verified path. Selection never crops exposure statistics."""

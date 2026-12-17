@@ -20,12 +20,15 @@ namespace BeamicPro.Bridge
         public int Width => 3;
         public int Height => 2;
         public int OriginalBpp => 12;
-        public Array DoubleData { get; set; } = new double[] { 0, 1, 2, 3, 4, 5 };
+        private Array doubleData = new double[] { 0, 1, 2, 3, 4, 5 };
+        public int DoubleReads, RawReads, ScalarReads;
+        public Array DoubleData { get { DoubleReads++; return doubleData; } set { doubleData = value; } }
         public bool IsBaselineCalibrated => false;
         public bool IsFrameCalibrated => false;
         public double BaseLineOffset => 0;
-        public int[] FrameData => ((double[])DoubleData).Select(v => (int)Math.Round(v * 256)).ToArray();
-        public double SingleDoubleData(uint x, uint y) => ((double[])DoubleData)[y * Width + x];
+        public int RawDivisor = 256;
+        public int[] FrameData { get { RawReads++; return ((double[])doubleData).Select(v => (int)Math.Round(v * RawDivisor)).ToArray(); } }
+        public double SingleDoubleData(uint x, uint y) { ScalarReads++; return ((double[])doubleData)[y * Width + x]; }
     }
     internal sealed class FakeInfo { public string Comment => "fake"; public string[] PartitionNames => new string[0]; }
     internal sealed class FakeSource {
@@ -61,7 +64,9 @@ namespace BeamicPro.Bridge
     {
         public FakeFrame ResultsPriorityFrame { get; } = new FakeFrame();
         public FakeInfo FrameInfoResults { get; } = new FakeInfo();
-        public FakeSource DataSource { get; } = new FakeSource();
+        private readonly FakeSource source = new FakeSource();
+        public int SourceReads;
+        public FakeSource DataSource { get { SourceReads++; return source; } }
         public FakeEgb EGB { get; } = new FakeEgb();
         public FakeCalibration Calibration { get; } = new FakeCalibration();
         public FakeSetup SaveLoadSetup { get; }
@@ -69,6 +74,12 @@ namespace BeamicPro.Bridge
         public FakeApp() { SaveLoadSetup = new FakeSetup(this); }
     }
     internal sealed class FakeProcessor { public int Averaging { get; set; } = 2; public int Summing { get; set; } = 1; }
+    public sealed class FakeRemoteFrame : MarshalByRefObject {
+        private int pixel = 256;
+        public int[] FrameData => new[] { pixel, pixel+1 };
+        public double SingleDoubleData(uint x, uint y) => (pixel+x)/256.0;
+        public void SetPixel(int value) { pixel = value; }
+    }
     internal sealed class FakeSetup {
         private readonly FakeApp app;
         public int Loads;
@@ -101,6 +112,7 @@ namespace BeamicPro.Bridge
             try {
                 var app = new FakeApp();
                 Check((int)VendorAccess.Value(app, "ResultsPriorityFrame.Width") == 3, "Width is on the frame object");
+                ExerciseCachedReader(app);
                 Check(VendorAccess.Value(app, "ResultsPriorityFrame.UniqueKey") is Guid, "Explicit interface properties must resolve");
                 Reject(() => VendorAccess.Value(app, "FrameInfoResults.ID"), "Missing old ID must be reported");
                 Check(VendorAccess.Token(ulong.MaxValue).Contains("18446744073709551615"), "Unsigned IDs must not overflow Int64");
@@ -136,10 +148,15 @@ namespace BeamicPro.Bridge
                     var reconstructed = NativeRaster.Reconstruct(fixedPoint, 0, expected[0], out var recoveredFactor);
                     Check(recoveredFactor == factor && NativeRaster.ExactlyEqual(reconstructed, expected),
                         "Public-sample reconstruction preserves signed, fractional, zero and extreme values at shift " + shift);
+                    var encodedRange = NativeRaster.Range(fixedPoint, factor);
+                    var decodedRange = NativeRaster.Range(expected);
+                    Check(NativeRaster.ExactlyEqual(encodedRange, decodedRange), "Compact integer range has decoded double units and signs");
                 }
                 Reject(() => NativeRaster.Reconstruct(fixedPoint, 0, 1.23, out var _), "Unknown normalization must fall back");
                 Check(!NativeRaster.ExactlyEqual(new[] { 0.0 }, new[] { -0.0 }), "Exact raster comparison detects signed zero differences");
                 var mailbox = new SnapshotMailbox();
+                ExerciseOwnedRasterPool();
+                ExercisePoolConcurrency();
                 mailbox.Put(new NativeSnapshot { SnapshotId = 1 });
                 mailbox.Put(new NativeSnapshot { SnapshotId = 2 });
                 Check(mailbox.Replaced == 1 && mailbox.Take().SnapshotId == 2 && mailbox.Take() == null, "Latest snapshot mailbox is bounded");
@@ -151,6 +168,9 @@ namespace BeamicPro.Bridge
                 gate.Leave(); gate.Close(); gate.Open();
                 Check(gate.TryEnter(), "Gate resumes after control"); gate.Leave();
 #if NETFRAMEWORK
+                ExerciseRemoteReader();
+                ExerciseSdkSwitch();
+                ExercisePublisherFailureRelease();
                 using (var mapping = MemoryMappedFile.CreateNew(null, 64))
                 using (var view = mapping.CreateViewAccessor()) {
                     var exact = new double[,] { { -12.25, 1.00000000000001 }, { 9, 1234.56789012345 } };
@@ -171,7 +191,154 @@ namespace BeamicPro.Bridge
             } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
         }
 
+        private static void ExerciseCachedReader(FakeApp app) {
+            var reader = new VendorAccess.Reader();
+            Check((Guid)reader.Value(app, "ResultsPriorityFrame.UniqueKey") == (Guid)app.ResultsPriorityFrame.Marker,
+                "Compiled getters support explicit public interface members");
+            foreach (bool enabled in new[] { false, true }) {
+                reader.Optimized = enabled;
+                var first = new FakeFrame { DoubleData = new double[] { -1, 2, 3, 4, 5, 6 } };
+                var second = new FakeFrame { DoubleData = new double[] { 9, 2, 3, 4, 5, 6 } };
+                Check((double)reader.Call(first, "SingleDoubleData", (uint)0, (uint)0) == -1
+                      && (double)reader.Call(second, "SingleDoubleData", (uint)0, (uint)0) == 9,
+                    "Member bindings invoke each current frame; no target or pixel value is cached");
+                Reject(() => reader.Value(first, "Missing"), "Missing properties are not fabricated by binding cache");
+                Reject(() => reader.Call(first, "Missing"), "Missing methods are not fabricated by binding cache");
+            }
+            reader.Optimized = true;
+            int before = app.SourceReads;
+            var scope = new VendorAccess.ReadScope(reader, app);
+            Check((string)scope.Value("DataSource.DataSource") == "Fake camera" && (string)scope.Value("DataSource.Status") == "RUNNING"
+                  && app.SourceReads == before+1, "One callback reuses the DataSource handle without suppressing its status read");
+            app.DataSource.DataSource = "Changed camera";
+            var next = new VendorAccess.ReadScope(reader, app);
+            Check((string)next.Value("DataSource.DataSource") == "Changed camera", "A new callback observes a changed source name");
+            app.DataSource.DataSource = "Fake camera";
+            var captured = new FakeFrame { DoubleData = new double[] { 7, 8, 9, 10, 11, 12 } };
+            next.Seed("ResultsPriorityFrame", captured);
+            Check((double)reader.Call(next.Value("ResultsPriorityFrame"), "SingleDoubleData", (uint)0, (uint)0) == 7,
+                "Frame scope preserves the object captured at callback entry");
+        }
+
+        private static int InUse(OwnedRasterPool pool) {
+            var report = pool.Report();
+            return (int)report.GetType().GetProperty("in_use").GetValue(report, null);
+        }
+
+        private static void ExerciseOwnedRasterPool() {
+            var pool = new OwnedRasterPool();
+            int[] source = { Int32.MinValue, Int32.MaxValue };
+            var a = pool.Copy(source, 2, 1);
+            source[0] = 999;
+            Check(a.Pixels[0] == Int32.MinValue && a.Pixels[1] == Int32.MaxValue,
+                "Pooled copies own every exact pixel independently of vendor array mutation");
+            var mailbox = new SnapshotMailbox();
+            mailbox.Put(new NativeSnapshot { Pixels=a.Pixels, Lease=a });
+            var publishing = mailbox.Take();
+            var b = pool.Copy(new[] { 3, 4 }, 2, 1);
+            int[] bArray = b.Pixels;
+            mailbox.Put(new NativeSnapshot { Pixels=b.Pixels, Lease=b });
+            var c = pool.Copy(new[] { 5, 6 }, 2, 1);
+            mailbox.Put(new NativeSnapshot { Pixels=c.Pixels, Lease=c });
+            var d = pool.Copy(new[] { 7, 8 }, 2, 1);
+            Check(Object.ReferenceEquals(d.Pixels, bArray) && publishing.Pixels.GetValue(0).Equals(Int32.MinValue)
+                  && c.Pixels[0] == 5, "Only a replaced pending lease is reused; publisher and newest snapshot stay immutable");
+            d.Dispose(); d.Dispose();
+            mailbox.Clear(); publishing.ReleasePixels();
+            Check(InUse(pool)==0, "Drop, clear, publish completion and duplicate disposal return leases exactly once");
+            var oldSize = pool.Copy(new[] { 1, 2 }, 2, 1);
+            var newSize = pool.Copy(new[] { 8, 9, 10 }, 3, 1);
+            oldSize.Dispose(); newSize.Dispose();
+            using (var fresh = pool.Copy(new[] { 11, 12, 13 }, 3, 1))
+                Check(fresh.Pixels.SequenceEqual(new[] { 11, 12, 13 }), "Size changes never reuse incompatible raster storage");
+            Reject(() => pool.Copy(new[] { 1, 2 }, 3, 1), "Pooled copies retain raster shape checks");
+            Check(InUse(pool)==0, "Invalid shape does not leak an active buffer lease");
+        }
+
+        private static void ExercisePoolConcurrency() {
+            var pool = new OwnedRasterPool();
+            var mailbox = new SnapshotMailbox();
+            bool done = false;
+            Exception failure = null;
+            var consumer = new Thread(() => {
+                try {
+                    while (true) {
+                        var snapshot = mailbox.Take();
+                        if (snapshot == null) {
+                            if (Volatile.Read(ref done)) break;
+                            Thread.Yield(); continue;
+                        }
+                        try {
+                            var pixels = (int[])snapshot.Pixels;
+                            for (int i=0; i<pixels.Length; i++) {
+                                if (pixels[i] != snapshot.SnapshotId) throw new Exception("In-flight raster overwritten");
+                                if (i==pixels.Length/2) Thread.Yield();
+                            }
+                        } finally { snapshot.ReleasePixels(); }
+                    }
+                } catch (Exception error) { failure = error; }
+            });
+            consumer.Start();
+            for (int id=1; id<=500; id++) {
+                var lease = pool.Copy(Enumerable.Repeat(id,512).ToArray(), 512, 1);
+                mailbox.Put(new NativeSnapshot { Pixels=lease.Pixels, Lease=lease, SnapshotId=id });
+                Thread.Yield();
+            }
+            Volatile.Write(ref done, true);
+            Check(consumer.Join(5000) && failure==null, "Concurrent slow publishing never observes a reused in-flight buffer");
+            mailbox.Clear();
+            var report = pool.Report();
+            Check(InUse(pool)==0 && (long)report.GetType().GetProperty("allocated").GetValue(report,null)<=3,
+                "One producer and bounded mailbox need at most three buffers and return every lease");
+        }
+
 #if NETFRAMEWORK
+        private static void ExercisePublisherFailureRelease() {
+            var bridge = new Bridge(new DeviceProfile(), TextWriter.Null);
+            var pool = new OwnedRasterPool();
+            var lease = pool.Copy(new[] { 1, 2 }, 2, 1);
+            var mailbox = (SnapshotMailbox)typeof(Bridge).GetField("mailbox",Private).GetValue(bridge);
+            Set(bridge,"paused",false);
+            // Missing metadata forces a publisher error after the pixel write.
+            mailbox.Put(new NativeSnapshot { Pixels=lease.Pixels,Lease=lease,Width=2,Height=1 });
+            var thread = new Thread(() => Call(bridge,"ReadFrames"));
+            Set(bridge,"reader",thread);
+            try {
+                thread.Start();
+                var deadline = DateTime.UtcNow.AddSeconds(3);
+                while (InUse(pool)>0 && DateTime.UtcNow<deadline) Thread.Sleep(5);
+                Check(InUse(pool)==0, "Publisher exceptions release owned buffers in finally");
+            } finally { bridge.Dispose(); }
+        }
+        private static void ExerciseSdkSwitch() {
+            using (var bridge = new Bridge(new DeviceProfile(), TextWriter.Null)) {
+                Set(bridge, "losslessCompared", 5); Set(bridge, "losslessContext", "old");
+                var reader = (VendorAccess.Reader)typeof(Bridge).GetField("sdk", Private).GetValue(bridge);
+                bridge.Command(new Dictionary<string, object> { ["method"]="set_sdk_access", ["mode"]="legacy_reflection" });
+                Check(!reader.Optimized && (int)typeof(Bridge).GetField("losslessCompared", Private).GetValue(bridge)==0,
+                    "SDK access switch revalidates full-array comparisons inside its control boundary");
+                bridge.Command(new Dictionary<string, object> { ["method"]="set_sdk_access", ["mode"]="cached_bindings_v1" });
+                Check(reader.Optimized && (long)typeof(Bridge).GetField("controlGeneration", Private).GetValue(bridge)==2,
+                    "SDK access mode changes cannot mix control generations");
+                Reject(() => bridge.Command(new Dictionary<string, object> { ["method"]="set_sdk_access", ["mode"]="unknown" }),
+                    "Unknown SDK access mode rejected");
+            }
+        }
+        private static void ExerciseRemoteReader() {
+            var domain = AppDomain.CreateDomain("beamic-public-proxy-check");
+            try {
+                var remote = (FakeRemoteFrame)domain.CreateInstanceAndUnwrap(typeof(FakeRemoteFrame).Assembly.FullName, typeof(FakeRemoteFrame).FullName);
+                var reader = new VendorAccess.Reader();
+                Check((double)reader.Call(remote, "SingleDoubleData", (uint)0, (uint)0) == 1,
+                    "Compiled method invocation works on a transparent remoting proxy");
+                reader.Call(remote, "SetPixel", 512);
+                var data = (int[])reader.Value(remote, "FrameData");
+                Check(data[0] == 512 && (double)reader.Call(remote, "SingleDoubleData", (uint)0, (uint)0) == 2,
+                    "Proxy bindings observe newly changed remote numerical data");
+                data[0] = -999;
+                Check(((int[])reader.Value(remote, "FrameData"))[0] == 512, "Binding cache never retains previously returned image arrays");
+            } finally { AppDomain.Unload(domain); }
+        }
         private static void ExerciseCameraFormats() {
             string directory = Path.Combine(Path.GetTempPath(), "beamic-format-test-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
@@ -243,15 +410,40 @@ namespace BeamicPro.Bridge
                 var frame = new FakeFrame { DoubleData = new double[] { -1, 0, .5, 1.75, 2.5, 3 } };
                 Func<string, object> read = path => VendorAccess.Value(frame, path.Substring("ResultsPriorityFrame.".Length));
                 var method = typeof(Bridge).GetMethod("ReadPixels", Private);
-                var arguments = new object[] { frame, read, 3, 2, "Fake", false };
-                var result = (double[])method.Invoke(bridge, arguments);
+                var arguments = new object[] { frame, read, 3, 2, "Fake", false, null };
+                Func<Array> readPixels = () => {
+                    (arguments[6] as IDisposable)?.Dispose(); arguments[6] = null;
+                    return (Array)method.Invoke(bridge, arguments);
+                };
+                var result = (double[])readPixels();
                 Check((bool)arguments[5] && NativeRaster.ExactlyEqual(result, (double[])frame.DoubleData), "Public API fast path is bit-exact on its validation frame");
                 Check((int)typeof(Bridge).GetField("losslessCompared", Private).GetValue(bridge) == 1, "Fast path records full frame verification");
+                Set(bridge, "normalizedIntegerTransport", true);
+                for (int n = 0; n < 5; n++) readPixels();
+                int comparisons = frame.DoubleReads;
+                int scalarReads = frame.ScalarReads;
+                var encoded = (int[])readPixels();
+                Check((bool)arguments[5] && encoded[0] == -256 && frame.DoubleReads == comparisons,
+                    "Negotiated compact path retains owned integers without another full double allocation/read after validation");
+                Check(frame.ScalarReads == scalarReads+3, "All three public scalar checks still run after full validation");
+                Check((int?)typeof(Bridge).GetField("readNormalizationDivisor", Private).GetValue(bridge) == 256,
+                    "Each compact frame carries its public-sample normalization divisor");
+                frame.RawDivisor = 128;
+                encoded = (int[])readPixels();
+                Check(encoded[0] == -128 && (int?)typeof(Bridge).GetField("readNormalizationDivisor", Private).GetValue(bridge) == 128,
+                    "Normalization is checked on each frame, not cached across scaling changes");
+                Set(bridge, "controlGeneration", 1L);
+                readPixels();
+                Check(frame.DoubleReads > comparisons, "Control generation changes repeat full-frame comparison");
                 frame.DoubleData = new double[] { 1.23, 0, .5, 1.75, 2.5, 3 };
                 arguments[5] = false;
-                result = (double[])method.Invoke(bridge, arguments);
+                result = (double[])readPixels();
                 Check(!(bool)arguments[5] && Object.ReferenceEquals(result, frame.DoubleData), "Unknown sample scaling falls back to original DoubleData");
                 Check((bool)typeof(Bridge).GetField("losslessDisabled", Private).GetValue(bridge), "Failed optimization stays disabled for the connection");
+                Check(typeof(Bridge).GetField("readNormalizationDivisor", Private).GetValue(bridge) == null,
+                    "Fallback cannot reuse a previous frame's integer normalization");
+                Check(InUse((OwnedRasterPool)typeof(Bridge).GetField("rasterBuffers", Private).GetValue(bridge))==0,
+                    "Failed reconstruction returns its pooled copy before falling back");
             }
         }
         private static void ExercisePreviewExposure() {
@@ -362,6 +554,30 @@ namespace BeamicPro.Bridge
                 Check(count() == 4, "Control callback returns without taking the command lock or publishing");
                 Thread.Sleep(60); Call(bridge, "FrameReady"); Until(() => count() == 5);
                 Check(output().Contains("\"type\":\"control_state\""), "Control boundary emitted for host invalidation");
+                profile.losslessFrameData = true; profile.losslessAssemblyVersion = "2.0.0.0";
+                profile.losslessAutomationSha256 = "abc"; Set(bridge, "automationSha256", "abc");
+                bridge.Command(new Dictionary<string, object> { ["method"] = "set_transport", ["encoding"] = "fixed_point_int32_v1" });
+                Thread.Sleep(60); Call(bridge, "FrameReady"); Until(() => count() == 6);
+                var compact = output().Split('\n').Where(l => l.Contains("\"type\":\"frame\""))
+                    .Select(l => json.Deserialize<Dictionary<string, object>>(l)).Last();
+                var compactDescriptor = (Dictionary<string, object>)compact["descriptor"];
+                Check((string)compactDescriptor["wire_encoding"] == "fixed_point_int32_v1"
+                    && (string)compactDescriptor["dtype"] == "<i4" && Convert.ToInt32(compactDescriptor["normalization_divisor"]) == 256,
+                    "Transport negotiation publishes an explicit lossless int32 descriptor");
+                var compactFrame = (Dictionary<string, object>)compactDescriptor["frame"];
+                var compactMetadata = (Dictionary<string, object>)compactFrame["metadata"];
+                Check((bool)compactDescriptor["preview_only"] && compactFrame["exposure_us"] == null
+                    && Convert.ToDouble(compactMetadata["pixel_maximum"]) == 999,
+                    "Compact transport retains normalized range and cannot promote preview validity");
+                using (var compactMap = MemoryMappedFile.OpenExisting((string)compactDescriptor["map_name"]))
+                using (var compactView = compactMap.CreateViewAccessor())
+                    Check(compactView.ReadInt32(Convert.ToInt64(compactDescriptor["offset"]) + 8 + 4 * 4) == 999 * 256,
+                        "Compact shared-memory pixels contain owned raw integers");
+                int doubleReads = app.ResultsPriorityFrame.DoubleReads, rawReads = app.ResultsPriorityFrame.RawReads;
+                typeof(Bridge).GetMethod("DiagnosticsCore", BindingFlags.NonPublic | BindingFlags.Instance)
+                    .Invoke(bridge, new object[] { false });
+                Check(app.ResultsPriorityFrame.DoubleReads == doubleReads && app.ResultsPriorityFrame.RawReads == rawReads,
+                    "Startup metadata diagnostics never read a raster before the camera has frames");
                 var diagnostic = json.Serialize(Call(bridge, "Diagnostics"));
                 Check(diagnostic.Contains("accepted_snapshots") && !diagnostic.Contains("\"pixels\""), "Bounded pixel-free diagnostics");
             } finally { bridge.Dispose(); }

@@ -18,6 +18,11 @@ def test_live_demo_render_fit_and_plugin_activation(application, tmp_path):
         assert window.last_frame is not None
         assert window.last_fit and window.last_fit.valid
         assert window.exposure.state.stable
+        # Imports, queued first paints and other tests can occupy the startup
+        # window. Keep the same throughput threshold, but allow bounded warmup.
+        deadline = time.monotonic() + 6
+        while (window.received_rate.fps < 15 or window.display_rate.fps < 15) and time.monotonic() < deadline:
+            pump(application, .1)
         assert window.received_rate.fps >= 15
         assert window.display_rate.fps >= 15
         assert window.activate("basic_analysis")

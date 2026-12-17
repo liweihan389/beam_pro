@@ -16,6 +16,8 @@ from level_math import (
     verify_height,
 )
 from level_plugin import LevelPlugin
+sys.path.insert(0, str(DIRECTORY.parent / "collimation"))
+from collimation_plugin import CollimationPlugin
 from width_math import WidthPoint
 
 
@@ -83,24 +85,22 @@ def test_invalid_or_repeated_new_positions():
 
 
 def test_coupler_change_invalidates_every_record_and_target():
-    plugin = LevelPlugin(Host(lambda event: None))
+    plugin = CollimationPlugin(Host(lambda event: None))
     plugin.on_activate()
-    plugin.settings["collimate_enabled"] = True
     plugin.points = [point(0), point(1000), point(500)]
     plugin.model = plugin.frozen = fit_interval(plugin.points, draws=1000)
-    plugin.target = {"y_px": 20}
-    plugin.height = {"near": object()}
     plugin.on_action("coupler_changed", {})
-    assert not plugin.points and not plugin.height and plugin.target is None
+    assert not plugin.points and plugin.collimation_result is None
     assert plugin.frozen is None and plugin.model is None and plugin.generation == 1
 
 
 def test_default_modes_and_coupler_requirement():
     events = []
-    plugin = LevelPlugin(Host(events.append))
+    plugin = CollimationPlugin(Host(events.append))
     plugin.on_activate()
-    assert plugin.settings["level_enabled"] and not plugin.settings["collimate_enabled"]
-    plugin.on_action("configure", {"collimate_enabled": True})
+    assert "level_enabled" not in plugin.settings
+    assert not any(f["id"] in ("level_enabled", "collimate_enabled") for f in plugin.fields())
+    plugin.on_action("configure", {})
     assert plugin.stage == "setup" and "调焦功能" in events[-1]["text"]
 
 
@@ -112,7 +112,7 @@ def test_width_collection_drops_duplicate_unstable_and_changed_exposure_frames()
     source = Simulator()
     source.level_mode = True
     events = []
-    plugin = LevelPlugin(Host(events.append))
+    plugin = CollimationPlugin(Host(events.append))
     plugin.on_activate()
 
     def frame():

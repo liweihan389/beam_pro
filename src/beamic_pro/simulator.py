@@ -27,6 +27,11 @@ class Simulator:
         self.rng = np.random.default_rng(23)
         self.waist_mode = False
         self.level_mode = False
+        self.double_height_mode = False
+        self.double_height_reference = True
+        self.double_height_position_mm = 220.
+        self.double_height_spacing_mm = 280.
+        self.double_height_kicks = np.zeros(2)  # upstream M1, downstream M2
         self.level_position_mm = 100.
         self.level_tilt = .0004
         self.level_focus = .9
@@ -52,6 +57,8 @@ class Simulator:
 
     def next_frame(self):
         self.frame_id += 1
+        if self.double_height_mode:
+            return self.double_height_frame()
         if self.level_mode:
             return self.level_frame()
         if self.waist_mode:
@@ -76,6 +83,21 @@ class Simulator:
                      self.epoch, "sim-320x240-1x-fixed", 4095,
                      pixel_pitch_um=5.2, exposure_verified=True, saturation_verified=True,
                      metadata={"simulated": True, "plane": self.plane, "color": self.color})
+
+    def double_height_frame(self):
+        z = self.double_height_position_mm
+        center_y = 239.5
+        if not self.double_height_reference:
+            center_y += 8+z*.004
+            center_y += (z+self.double_height_spacing_mm)*self.double_height_kicks[0]+z*self.double_height_kicks[1]
+        y, x = np.mgrid[:480, :640]
+        image = 12+3100*self.exposure_us/1000*np.exp(-2*((x-319.5)**2/55**2+(y-center_y)**2/45**2))
+        image += self.rng.normal(0, 1., image.shape)
+        return Frame(self.frame_id, np.clip(image, 0, 4095).astype(np.float32), time.monotonic_ns(),
+                     self.exposure_us, self.epoch, 'sim-double-height-640x480-20um', 4095,
+                     pixel_pitch_um=20., exposure_verified=True, saturation_verified=True,
+                     metadata={'simulated': True, 'double_height_position_mm': z,
+                               'double_height_reference': self.double_height_reference})
 
     def level_frame(self):
         z = self.level_position_mm

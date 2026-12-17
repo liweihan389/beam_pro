@@ -17,37 +17,39 @@ def wait(app, window, predicate, timeout=15):
 
 def start(app, window, collimate=False, both=False):
     wait(app, window, lambda: window.capture_ready and window.exposure.state.stable)
-    window.level_panel.buttons["activate"].click()
+    window.plugin_panels["collimation" if collimate else "level"].buttons["activate"].click()
     wait(
         app,
         window,
         lambda: (
-            "configure" in window.level_panel.buttons
+            "configure" in panel(window).buttons
             and window.last_frame.coordinate_key.startswith("sim-level")
             and window.exposure.state.stable
         ),
     )
     wait(
-        app, window, lambda: window.level_panel.controls["pixel_pitch_um"].value() == 20
+        app, window, lambda: panel(window).controls["pixel_pitch_um"].value() == 20
     )
     if collimate:
-        window.level_panel.controls["collimate_enabled"].setChecked(True)
-        window.level_panel.controls["level_enabled"].setChecked(both)
-        window.level_panel.controls["coupler_confirmed"].setChecked(True)
-    window.level_panel.buttons["configure"].click()
-    wait(app, window, lambda: window.plugin_states["level"]["data"]["stage"] != "setup")
+        panel(window).controls["coupler_confirmed"].setChecked(True)
+    panel(window).buttons["configure"].click()
+    wait(app, window, lambda: window.plugin_states[window.interactive]["data"]["stage"] != "setup")
 
 
 def record(app, window, predicate, z=None):
-    wait(app, window, lambda: "record" in window.level_panel.buttons)
+    wait(app, window, lambda: "record" in panel(window).buttons)
     if z is not None:
-        window.level_panel.controls["z_mm"].setValue(z)
-    window.level_panel.buttons["record"].click()
+        panel(window).controls["z_mm"].setValue(z)
+    panel(window).buttons["record"].click()
     wait(app, window, predicate)
 
 
+def panel(window):
+    return window.plugin_panels[window.interactive or "level"]
+
+
 def state(window):
-    return window.plugin_states["level"]["data"]
+    return window.plugin_states[window.interactive]["data"]
 
 
 def test_entire_level_workflow_preserves_horizontal_freedom(application, tmp_path):
@@ -56,8 +58,8 @@ def test_entire_level_workflow_preserves_horizontal_freedom(application, tmp_pat
     try:
         start(application, window)
         assert (
-            window.level_panel.controls == {}
-            or not state(window)["settings"]["collimate_enabled"]
+            panel(window).controls == {}
+            or "distance_ratio" in state(window)["settings"]
         )
         record(application, window, lambda: state(window)["level_near_recorded"])
         record(application, window, lambda: state(window)["stage"] == "level_guide")
@@ -78,7 +80,7 @@ def test_entire_level_workflow_preserves_horizontal_freedom(application, tmp_pat
         for _ in range(21):
             up.click()
         wait(application, window, lambda: state(window)["reached"])
-        window.level_panel.buttons["confirm_far"].click()
+        panel(window).buttons["confirm_far"].click()
         wait(application, window, lambda: state(window)["stage"] == "level_return")
         record(application, window, lambda: state(window)["stage"] == "level_done")
         assert state(window)["height_result"]["passed"]
@@ -99,20 +101,20 @@ def test_collimation_five_points_and_state_reset(application, tmp_path):
         assert state(window)["stage"] == "focus"
         window.level_focus.setValue(0)
         wait(application, window, lambda: state(window)["generation"] == 1)
-        window.level_panel.buttons["start_validation"].click()
+        panel(window).buttons["start_validation"].click()
         for n in range(1, 6):
             if n == 4:
                 wait(
                     application,
                     window,
-                    lambda: "continue" in window.level_panel.buttons,
+                    lambda: "continue" in panel(window).buttons,
                 )
-                window.level_panel.buttons["continue"].click()
+                panel(window).buttons["continue"].click()
             record(application, window, lambda n=n: state(window)["count"] == n)
         assert state(window)["stage"] == "collimation_final"
         assert state(window)["joint_validation"]["passed"]
         assert state(window)["collimation_result"]["passed"]
-        assert "start_level" not in window.level_panel.buttons
+        assert "start_level" not in panel(window).buttons
         window.level_focus.setValue(0.1)
         wait(application, window, lambda: state(window)["generation"] == 2)
         assert (

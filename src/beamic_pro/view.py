@@ -7,8 +7,9 @@ from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPen, QPixmap, QTransform, qRgb
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
+from PySide6.QtGui import QBrush, QColor, QImage, QPen, QPixmap, QTransform, qRgb
+from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
+                              QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView)
 
 from .display import display_indices, display_levels
 
@@ -28,6 +29,8 @@ class BeamView(QGraphicsView):
         self.setRenderHint(__import__("PySide6.QtGui", fromlist=["QPainter"]).QPainter.RenderHint.Antialiasing)
         self.setMinimumSize(480, 360)
         self.items = []
+        self.reuse_overlay_items = True
+        self._overlay_pool = {}
         self.selection = None
         self.selecting = False
         self.start_point = None
@@ -106,6 +109,22 @@ class BeamView(QGraphicsView):
             self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
         self.render_times_ms.append((time.perf_counter() - started) * 1000)
 
+    def clear_image(self):
+        """A disconnected camera must not leave its raster presented as live."""
+        self.selection = None
+        self.selecting = False
+        self.start_point = None
+        if self.rectangle is not None:
+            self.scene().removeItem(self.rectangle)
+            self.rectangle = None
+        self.clear_fixed_circle()
+        self.overlays(None, [])
+        self.image_item.setPixmap(QPixmap())
+        self.rendered_frame = None
+        self.display_levels = None
+        self.dimensions = self.render_shape = None
+        self.displayed_frame_id = self.last_painted_id = -1
+
     def set_fit_freshness(self, current, age_s, failed=False):
         self.fit_current = bool(current and age_s <= 2)
         self.fit_age_s = max(0., float(age_s))
@@ -115,15 +134,57 @@ class BeamView(QGraphicsView):
     def overlays(self, fit=None, shapes=None):
         self.current_fit = fit
         self.plugin_shapes = shapes or []
-        for item in self.items:
-            self.scene().removeItem(item)
+        if not self.reuse_overlay_items:
+            for pool in self._overlay_pool.values():
+                for item in pool:
+                    self.scene().removeItem(item)
+            self._overlay_pool.clear()
         self.items.clear()
+        used = {}
+
+        def acquire(kind):
+            pool = self._overlay_pool.setdefault(kind, [])
+            index = used.get(kind, 0)
+            if index == len(pool):
+                item = kind()
+                self.scene().addItem(item)
+                pool.append(item)
+            item = pool[index]
+            used[kind] = index + 1
+            item.setVisible(True)
+            item.setPos(0, 0)
+            item.setRotation(0)
+            item.setData(0, None)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, False)
+            return item
+
+        def add_line(x1, y1, x2, y2, pen):
+            item = acquire(QGraphicsLineItem)
+            item.setLine(x1, y1, x2, y2)
+            item.setPen(pen)
+            return item
+
+        def add_rect(x, y, width, height, pen, brush=None):
+            item = acquire(QGraphicsRectItem)
+            item.setRect(x, y, width, height)
+            item.setPen(pen)
+            item.setBrush(QBrush(brush) if brush is not None else QBrush(Qt.BrushStyle.NoBrush))
+            return item
+
+        def add_text(value):
+            item = acquire(QGraphicsTextItem)
+            if item.toPlainText() != value:
+                item.setPlainText(value)
+            return item
+
         def ellipse(x, y, rx, ry, angle, color, dashed=False):
             pen = QPen(QColor(color), 1.2)
             pen.setCosmetic(True)
             if dashed:
                 pen.setStyle(Qt.PenStyle.DashLine)
-            item = self.scene().addEllipse(-rx, -ry, 2 * rx, 2 * ry, pen)
+            item = acquire(QGraphicsEllipseItem)
+            item.setRect(-rx, -ry, 2 * rx, 2 * ry)
+            item.setPen(pen)
             item.setPos(x, y)
             item.setRotation(math.degrees(angle))
             self.items.append(item)
@@ -136,7 +197,7 @@ class BeamView(QGraphicsView):
                 (x-5, y, x+5, y), (x, y-5, x, y+5)]
             for stroke in (outline, pen):
                 for segment in segments:
-                    item = self.scene().addLine(*segment, stroke)
+                    item = add_line(*segment, stroke)
                     item.setData(0, role)
                     self.items.append(item)
         # Analysis and display have independent cadences. A fixed-reference
@@ -152,7 +213,7 @@ class BeamView(QGraphicsView):
             pen.setCosmetic(True)
             if not self.fit_current:
                 pen.setStyle(Qt.PenStyle.DashLine)
-            item = self.scene().addLine(reference_x, reference_y, fit.center_x, fit.center_y, pen)
+            item = add_line(reference_x, reference_y, fit.center_x, fit.center_y, pen)
             item.setData(0, "center_link")
             self.items.append(item)
         if self.auto_circle and circle_fit and circle_fit.radius_minor > 0:
@@ -163,20 +224,20 @@ class BeamView(QGraphicsView):
             cross(x, y, "#d5b4ff" if self.fixed_fit else ("#7ce5cb" if circle_fit.valid else "#f3ba62"),
                   "circle_center")
             if not self.fixed_fit and not self.fit_current:
-                text = self.scene().addText(("识别失败 · " if self.fit_failed else "") + f"上次定位，距收帧 {self.fit_age_s:.2f} 秒")
+                text = add_text(("识别失败 · " if self.fit_failed else "") + f"上次定位，距收帧 {self.fit_age_s:.2f} 秒")
                 text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 text.setDefaultTextColor(QColor("#ffcc6e"))
                 text.setPos(x + 8, y + 8)
                 text.setData(0, "stale_fit")
                 self.items.append(text)
             if self.fixed_fit:
-                text = self.scene().addText("手动参考圈" if self.fixed_edited else "固定参考圈")
+                text = add_text("手动参考圈" if self.fixed_edited else "固定参考圈")
                 text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 text.setDefaultTextColor(QColor("#d5b4ff"))
                 text.setPos(x + circle_fit.radius_major + 5, y)
                 self.items.append(text)
                 if self.fixed_editable:
-                    handle = self.scene().addRect(-4, -4, 8, 8, QPen(QColor("#d5b4ff")), QColor("#d5b4ff"))
+                    handle = add_rect(-4, -4, 8, 8, QPen(QColor("#d5b4ff")), QColor("#d5b4ff"))
                     handle.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                     handle.setPos(x + circle_fit.radius_major * math.cos(circle_fit.angle_rad),
                                   y + circle_fit.radius_major * math.sin(circle_fit.angle_rad))
@@ -187,7 +248,7 @@ class BeamView(QGraphicsView):
             if self.fixed_fit is not None or not self.auto_circle or np.linalg.norm(fit.center - fit.boundary_center) > .1:
                 cross(fit.center_x, fit.center_y, "#f4fafc", "live_center", diagonal=True)
         if live_valid and self.fixed_fit and not self.fit_current and (self.track_center or self.connect_centers):
-            text = self.scene().addText(f"最新定位 · 距收帧 {self.fit_age_s:.2f} s")
+            text = add_text(f"最新定位 · 距收帧 {self.fit_age_s:.2f} s")
             text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
             text.setDefaultTextColor(QColor("#ffcc6e"))
             text.setPos(fit.center_x + 8, fit.center_y + 8)
@@ -205,15 +266,15 @@ class BeamView(QGraphicsView):
                         continue
                     pen = QPen(QColor("#ffcc6e"), 1.5)
                     pen.setCosmetic(True)
-                    item = self.scene().addLine(0, y, width, y, pen)
+                    item = add_line(0, y, width, y, pen)
                     item.setData(0, "height_target")
                     self.items.append(item)
                     brush = QColor("#ffcc6e")
                     brush.setAlpha(35)
-                    band = self.scene().addRect(0, max(0,y-half), width, min(height,y+half)-max(0,y-half), QPen(Qt.PenStyle.NoPen), brush)
+                    band = add_rect(0, max(0,y-half), width, min(height,y+half)-max(0,y-half), QPen(Qt.PenStyle.NoPen), brush)
                     band.setData(0, "height_tolerance")
                     self.items.append(band)
-                    label = self.scene().addText(str(shape.get("label", "等高目标")))
+                    label = add_text(str(shape.get("label", "等高目标")))
                     label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                     label.setDefaultTextColor(QColor("#ffcc6e"))
                     label.setPos(4,y+3)
@@ -227,7 +288,7 @@ class BeamView(QGraphicsView):
                     ellipse(x, y, radius, max(0.3, float(shape.get("radius_y", radius))),
                             float(shape.get("angle_rad", 0)), "#ffcc6e")
                     cross(x, y, "#ffcc6e")
-                    text = self.scene().addText(str(shape.get("label", "目标")))
+                    text = add_text(str(shape.get("label", "目标")))
                     text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                     text.setDefaultTextColor(QColor("#ffcc6e"))
                     text.setPos(x + 6, y + 6)
@@ -238,7 +299,10 @@ class BeamView(QGraphicsView):
             x0, y0, x1, y1 = self.selection
             pen = QPen(QColor("#8bb9ff"), 1, Qt.PenStyle.DashLine)
             pen.setCosmetic(True)
-            self.items.append(self.scene().addRect(x0, y0, x1-x0, y1-y0, pen))
+            self.items.append(add_rect(x0, y0, x1-x0, y1-y0, pen))
+        for kind, pool in self._overlay_pool.items():
+            for item in pool[used.get(kind, 0):]:
+                item.setVisible(False)
 
     def set_auto_circle(self, enabled):
         self.auto_circle = bool(enabled)

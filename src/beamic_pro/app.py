@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+from packaging.version import InvalidVersion, Version
 from beamic_sdk.alignment import Geometry
 from PySide6.QtCore import QEvent, QObject, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -50,6 +51,7 @@ from PySide6.QtWidgets import (
 from .bridge_client import BridgeClient
 from .camera_settings import CameraSettings
 from .diagnostics import DiagnosticRecorder
+from .disclosure import Disclosure
 from .display import DisplaySettings
 from .exposure import ExposureController
 from .manual_exposure import adjust_manual_exposure, format_exposure
@@ -60,6 +62,7 @@ from .plugin_panel import PluginPanel
 from .plugin_runtime import PluginProcess
 from .plugin_store import PluginStore
 from .preview import PreviewFrame
+from .preview_presence import PreviewPresenceWorker
 from .radius_readout import RadiusReadout, RadiusSettings, radius_readout, radius_text
 from .simulator import Simulator
 from .stream import AdaptiveRate, Latest, RateMeter, SharedPublisher
@@ -75,6 +78,7 @@ def assets_root():
 
 
 class Signals(QObject):
+    frame_available = Signal()
     fit_ready = Signal(object)
     plugin_event = Signal(str, object)
     bridge_event = Signal(object)
@@ -82,7 +86,7 @@ class Signals(QObject):
 
 
 class Window(QMainWindow):
-    def __init__(self, data_dir=None, demo=False, localization_interval=0.0):
+    def __init__(self, data_dir=None, demo=False, localization_interval=0.0, *, preview_optimizations=True):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle("beamic pro · 光学实验助手")
@@ -117,10 +121,18 @@ class Window(QMainWindow):
         self.store = PluginStore(root / "plugins", self.plugin_python, wheels[-1] if wheels else self.assets / "sdk")
         self.source = None
         self.source_generation = 0
+        self.bridge_paths = None
+        self.bridge_connecting = False
+        self.hotplug_pending = False
+        self.hotplug_suspended = False
+        self.hotplug_next_check = 0.
+        self.bridge_ready_at = 0.
+        self.preferred_camera = None
         self.selection_generation = 0
         self.frames = Latest()
         self.jobs = Latest()
         self.signals = Signals(self)
+        self.signals.frame_available.connect(self.consume_available_frame, Qt.ConnectionType.QueuedConnection)
         self.signals.fit_ready.connect(self.fit_result)
         self.signals.plugin_event.connect(self.plugin_event)
         self.signals.bridge_event.connect(self.bridge_event)
@@ -132,6 +144,9 @@ class Window(QMainWindow):
         self.analyzer = threading.Thread(target=self.analyze, daemon=True)
         self.analyzer.start()
         self.exposure = ExposureController()
+        self.preview_presence_worker = PreviewPresenceWorker()
+        self.preview_optimizations = bool(preview_optimizations)
+        self.ui_frame_timings = deque(maxlen=512)
         self.exposure_times_ms = deque(maxlen=200)
         self.rate = AdaptiveRate()
         self.received_rate, self.fit_rate, self.display_rate = RateMeter(), RateMeter(), RateMeter()
@@ -176,6 +191,7 @@ class Window(QMainWindow):
         self.tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.tick_timer.timeout.connect(self.tick)
         self.tick_timer.start(10)
+        self.set_preview_optimizations(self.preview_optimizations)
         self.last_render = 0
         self.next_render = 0
         self.status_timer = QTimer(self)
@@ -184,15 +200,38 @@ class Window(QMainWindow):
         if demo:
             QTimer.singleShot(0, self.connect_demo)
 
+    def set_preview_optimizations(self, enabled):
+        """Internal A/B switch; both paths use the same numeric camera data."""
+        self.preview_optimizations = bool(enabled)
+        self.frames.set_notify(self.signals.frame_available.emit if enabled else None)
+        self.view.reuse_overlay_items = bool(enabled)
+        self.preview_presence_worker.reset()
+        self.exposure.preview_presence_provider = self.preview_presence_worker.get if enabled else None
+        self.exposure.preview_presence_reset = self.preview_presence_worker.reset if enabled else None
+        self.exposure.preview_presence = None
+        if enabled and isinstance(self.source, BridgeClient):
+            self.tick_timer.stop()
+        else:
+            self.tick_timer.start(10)
+
+    def consume_available_frame(self):
+        self.frames.acknowledge_notification()
+        if self.preview_optimizations and not self.closing:
+            self.tick()
+
+    def enqueue_frame(self, generation, frame):
+        frame.metadata['ui_mailbox_put_perf_ns'] = time.perf_counter_ns()
+        self.frames.put((generation, frame))
+
     def build_ui(self):
         container = QWidget()
         self.setCentralWidget(container)
         outer = QVBoxLayout(container)
         header = QHBoxLayout()
         title = QLabel("beamic pro")
-        title.setStyleSheet("font-size:26px; font-weight:700; color:#7ce5cb")
+        title.setStyleSheet("font-size:21px; font-weight:700; color:#7ce5cb")
         header.addWidget(title)
-        self.source_label = QLabel("尚未连接 · 默认仅在内存使用，诊断保存需手动开启")
+        self.source_label = QLabel("尚未连接")
         header.addWidget(self.source_label, 1)
         demo_button = QPushButton("模拟光路")
         demo_button.clicked.connect(self.connect_demo)
@@ -207,8 +246,14 @@ class Window(QMainWindow):
         self.pause_button.setEnabled(False)
         self.pause_button.clicked.connect(self.pause_real_capture)
         header.addWidget(self.pause_button)
+        self.sidebar_button = QPushButton("收起插件栏 ›")
+        self.sidebar_button.setCheckable(True)
+        self.sidebar_button.toggled.connect(self.toggle_sidebar)
+        header.addWidget(self.sidebar_button)
         outer.addLayout(header)
-        controls = QHBoxLayout()
+        capture_controls = QWidget()
+        controls = QHBoxLayout(capture_controls)
+        controls.setContentsMargins(0, 0, 0, 0)
         controls.addWidget(QLabel("目标新帧率"))
         self.fps_input = QDoubleSpinBox()
         self.fps_input.setRange(1, 500)
@@ -232,9 +277,8 @@ class Window(QMainWindow):
         controls.addWidget(self.mode)
         self.auto_exposure_input = QCheckBox("曝光稳定")
         self.auto_exposure_input.setChecked(True)
-        self.auto_exposure_input.setToolTip("无光斑时曝光按50 ms阶梯搜索，最高400 ms或设备上限；98%仅作参考，信号充足且未饱和便保持当前曝光，通常接受峰值70%～99%。档位受限时优先保留较低未饱和档位，连续3帧后稳定。框选不改变全图曝光统计。未知逐帧曝光/量程时仅控制预览，不开放正式测量。关闭后保持当前曝光。")
+        self.auto_exposure_input.setToolTip("初次无光斑时按50 ms阶梯搜索，最高400 ms或设备上限；跟踪后短暂失光先保持曝光，连续3帧确认后最多加倍搜索。饱和时曝光减半，大面积饱和降至1/4；过弱时回补并保留饱和余量。信号充足且未饱和便保持当前档位，98%仅作参考；连续3帧后稳定。框选不改变全图曝光统计，曝光切换仍丢弃过渡帧。未知逐帧曝光/量程时仅控制预览，不开放正式测量。关闭后保持当前曝光。")
         self.auto_exposure_input.toggled.connect(self.change_auto_exposure)
-        controls.addWidget(self.auto_exposure_input)
         self.preview_priority_input = QCheckBox("优先刷新")
         self.preview_priority_input.setChecked(True)
         self.preview_priority_input.setToolTip("保持请求帧率；设备或接口较慢时实报收到的快照率，仅显示本身持续过慢时降档。")
@@ -245,9 +289,11 @@ class Window(QMainWindow):
         clear_button.clicked.connect(self.clear_selection)
         controls.addWidget(select_button)
         controls.addWidget(clear_button)
-        outer.addLayout(controls)
+        self.capture_options = Disclosure("采集参数与主光斑选择", capture_controls)
+        outer.addWidget(self.capture_options)
         exposure_row = QHBoxLayout()
-        exposure_row.addWidget(QLabel("曝光时长"))
+        exposure_row.addWidget(self.auto_exposure_input)
+        exposure_row.addWidget(QLabel("曝光"))
         self.exposure_value_label = QLabel("—")
         self.exposure_value_label.setMinimumWidth(100)
         self.exposure_value_label.setStyleSheet("font-size:18px; font-weight:600; color:#7ce5cb")
@@ -263,7 +309,8 @@ class Window(QMainWindow):
         self.exposure_label.setWordWrap(True)
         exposure_row.addWidget(self.exposure_label, 1)
         outer.addLayout(exposure_row)
-        splitter = QSplitter()
+        splitter = self.main_splitter = QSplitter()
+        splitter.setChildrenCollapsible(False)
         self.view = BeamView()
         self.view.set_display_mode(self.display_settings.mode)
         self.view.roi_selected.connect(self.select_roi)
@@ -274,7 +321,7 @@ class Window(QMainWindow):
         image_layout = QVBoxLayout(image_panel)
         image_layout.setContentsMargins(0, 0, 0, 0)
         circle_row = QHBoxLayout()
-        circle_controls = QVBoxLayout()
+        circle_controls = QHBoxLayout()
         self.auto_circle = QCheckBox("自动定圈")
         self.auto_circle.setChecked(True)
         self.auto_circle.toggled.connect(self.change_auto_circle)
@@ -286,7 +333,7 @@ class Window(QMainWindow):
         circle_controls.addWidget(self.fixed_circle_button)
         circle_row.addLayout(circle_controls)
         self.fixed_options = QWidget()
-        fixed_options_layout = QVBoxLayout(self.fixed_options)
+        fixed_options_layout = QHBoxLayout(self.fixed_options)
         fixed_options_layout.setContentsMargins(4, 0, 8, 0)
         self.track_center_input = QCheckBox("追踪新光斑中心")
         self.track_center_input.setChecked(True)
@@ -305,14 +352,13 @@ class Window(QMainWindow):
         self.fixed_options.hide()
         self.circle_note = QLabel("拟合圈标出边界及中心，颜色不代替拟合边界。\n实际定位和测量持续更新。")
         self.circle_note.setWordWrap(True)
-        circle_row.addWidget(self.circle_note, 1)
+        circle_row.addStretch()
         image_layout.addLayout(circle_row)
         self.display_note = QLabel()
         self.display_note.setWordWrap(True)
         self.update_display_status()
-        image_layout.addWidget(self.display_note)
         image_layout.addWidget(self.view, 1)
-        self.radius_group = QGroupBox("束腰半径（μm）")
+        self.radius_group = QGroupBox()
         radius_layout = QVBoxLayout(self.radius_group)
         radius_row = QHBoxLayout()
         radius_row.addWidget(QLabel("模式"))
@@ -341,14 +387,28 @@ class Window(QMainWindow):
         self.fit_label.setWordWrap(True)
         self.fit_label.setToolTip("按指定纯LG模式计算：w=(D4σ直径/2)×采集像元间距÷成像倍率÷√(2p+|l|+1)。主值是长短轴w的平方平均根；不是亮环峰值半径。CCD不在束腰面时只表示当前面的w(z)，不能由单帧确定最小束腰。像元预设不是标定，正式测量验证条件保持有效。")
         radius_layout.addWidget(self.fit_label)
-        image_layout.addWidget(self.radius_group)
+        self.radius_options = Disclosure("束腰半径（μm）", self.radius_group, expanded=True)
+        image_layout.addWidget(self.radius_options)
         self.metrics_label = QLabel("新帧 0 FPS · 有效拟合 0 FPS · 显示 0 FPS")
         self.metrics_label.setWordWrap(True)
         image_layout.addWidget(self.metrics_label)
+        details_body = QWidget()
+        details_layout = QVBoxLayout(details_body)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        details_layout.addWidget(self.circle_note)
+        details_layout.addWidget(self.display_note)
+        self.detail_metrics = QLabel()
+        self.detail_metrics.setWordWrap(True)
+        details_layout.addWidget(self.detail_metrics)
+        self.image_details = Disclosure("显示说明与性能详情", details_body)
+        image_layout.addWidget(self.image_details)
         splitter.addWidget(image_panel)
         self.tabs = QTabWidget()
-        self.tabs.setMinimumWidth(360)
-        self.tabs.setMaximumWidth(460)
+        self.tabs.setMinimumWidth(320)
+        self.tabs.setMaximumWidth(480)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
         experiment = QWidget()
         layout = QVBoxLayout(experiment)
         self.alignment_notice = QLabel("DM固定 · 只调蓝光两面反射镜\n光路：M1远镜 → M2近镜 → DM → CCD\n调节顺序：先M2，再M1；红光光路保持固定。")
@@ -366,7 +426,8 @@ class Window(QMainWindow):
             spin.setValue(value)
             form.addRow(label, spin)
             self.geometry_inputs[key] = spin
-        layout.addWidget(geometry_group)
+        self.alignment_parameters = Disclosure("光路距离参数", geometry_group, expanded=True)
+        layout.addWidget(self.alignment_parameters)
         start = QPushButton("开始双镜合束（DM固定）")
         start.clicked.connect(self.start_alignment)
         layout.addWidget(start)
@@ -411,9 +472,16 @@ class Window(QMainWindow):
         self.waist_panel = PluginPanel(self.waist_action)
         self.tabs.addTab(self.waist_panel, "束腰测量")
         self.level_panel = PluginPanel(lambda action, values: self.panel_action("level", action, values),
-                                       identity="level", title="单镜等高与准直")
-        self.tabs.addTab(self.level_panel, "等高／准直")
-        self.plugin_panels = {"waist": self.waist_panel, "level": self.level_panel}
+                                       identity="level", title="单镜光高")
+        self.tabs.addTab(self.level_panel, "单镜光高")
+        self.collimation_panel = PluginPanel(lambda action, values: self.panel_action("collimation", action, values),
+                                             identity="collimation", title="准直")
+        self.tabs.addTab(self.collimation_panel, "准直")
+        self.double_height_panel = PluginPanel(lambda action, values: self.panel_action("double_height", action, values),
+                                               identity="double_height", title="双镜标准光高")
+        self.tabs.addTab(self.double_height_panel, "双镜光高")
+        self.plugin_panels = {"waist": self.waist_panel, "level": self.level_panel,
+                              "collimation": self.collimation_panel, "double_height": self.double_height_panel}
         self.level_demo = QGroupBox("模拟单镜／coupler（不控制硬件）")
         demo_form = QFormLayout(self.level_demo)
         self.level_position = QDoubleSpinBox()
@@ -437,6 +505,17 @@ class Window(QMainWindow):
         demo_form.addRow(row)
         self.level_panel.widget().layout().insertWidget(4, self.level_demo)
         self.level_demo.hide()
+        self.double_height_demo = QGroupBox("模拟双镜（不控制硬件）")
+        double_demo_layout = QHBoxLayout(self.double_height_demo)
+        self.double_height_mirror = QComboBox()
+        self.double_height_mirror.addItems(["M2 下游镜", "M1 上游镜"])
+        double_demo_layout.addWidget(self.double_height_mirror)
+        for label, direction in [("光斑上移", -1), ("光斑下移", 1)]:
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, d=direction: self.double_height_sim_mirror(d))
+            double_demo_layout.addWidget(button)
+        self.double_height_panel.widget().layout().insertWidget(4, self.double_height_demo)
+        self.double_height_demo.hide()
         library = QWidget()
         library_layout = QVBoxLayout(library)
         library_layout.addWidget(QLabel("本地插件 · 共用独立的插件依赖环境"))
@@ -489,6 +568,18 @@ class Window(QMainWindow):
         self.full_frame_measurement_input.setToolTip("关闭：预览和测量都使用保留完整视野的2×2 binning。开启：测量模式使用全幅，找光模式仍用2×2。切换格式会暂停预览并清空旧框选和测量；全幅速度可能较低。")
         self.full_frame_measurement_input.toggled.connect(self.change_camera_settings)
         settings_layout.addRow(self.full_frame_measurement_input)
+        self.hotplug_input = QCheckBox("相机热插拔自动重连（默认开启）")
+        self.hotplug_input.setChecked(self.camera_settings.hotplug_enabled)
+        self.hotplug_input.setToolTip("连接过相机后，无新帧超过3秒时在后台重新检测。优先恢复原相机；原相机不在场且只有一台时连接该相机；多台时需选择。换相机会清空旧圈、坐标和测量，并重新稳定曝光；手动暂停时不自动重连。")
+        self.hotplug_input.toggled.connect(self.change_hotplug)
+        settings_layout.addRow(self.hotplug_input)
+        self.hotplug_camera_input = QComboBox()
+        self.hotplug_camera_input.hide()
+        settings_layout.addRow(self.hotplug_camera_input)
+        self.hotplug_connect_button = QPushButton("连接所选CCD")
+        self.hotplug_connect_button.clicked.connect(self.connect_detected_camera)
+        self.hotplug_connect_button.hide()
+        settings_layout.addRow(self.hotplug_connect_button)
         self.camera_format_label = QLabel("默认2×2 binning · 保留完整视野")
         self.camera_format_label.setWordWrap(True)
         settings_layout.addRow("相机格式", self.camera_format_label)
@@ -565,13 +656,24 @@ class Window(QMainWindow):
         self.tabs.addTab(diagnostics, "状态与预检")
         self.tabs.currentChanged.connect(self.resize_plugin_tab)
         splitter.addWidget(self.tabs)
-        splitter.setSizes([900, 390])
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([980, 360])
+        self.sidebar_width = 360
         outer.addWidget(splitter, 1)
 
     def resize_plugin_tab(self, index):
-        waist = self.tabs.currentWidget() in self.plugin_panels.values()
-        self.tabs.setMinimumWidth(560 if waist else 360)
-        self.tabs.setMaximumWidth(620 if waist else 460)
+        # Plugin forms wrap instead of stealing half of the image width.
+        self.tabs.setMinimumWidth(320)
+        self.tabs.setMaximumWidth(480)
+
+    def toggle_sidebar(self, collapsed):
+        if collapsed:
+            self.sidebar_width = max(320, self.main_splitter.sizes()[1])
+        self.tabs.setVisible(not collapsed)
+        self.sidebar_button.setText("‹ 展开插件栏" if collapsed else "收起插件栏 ›")
+        if not collapsed:
+            self.main_splitter.setSizes([max(1, self.main_splitter.width()-self.sidebar_width), self.sidebar_width])
 
     def log_message(self, message):
         self.log.appendPlainText(time.strftime("%H:%M:%S ") + str(message))
@@ -627,10 +729,13 @@ class Window(QMainWindow):
         self.last_frame = self.last_fit = None
         self.last_fit_frame = None
         self.view.current_fit = None
+        self.view.clear_image()
         self.release_fixed_circle()
         self.capture = None
         self.coordinate_key = None
         self.exposure = ExposureController()
+        self.set_preview_optimizations(self.preview_optimizations)
+        self.tick_timer.start(10)  # Discovery/demo still need their polling fallback.
         self.exposure.set_enabled(self.auto_exposure_input.isChecked())
         self.pending_exposure = False
         self.last_control_error = None
@@ -657,6 +762,7 @@ class Window(QMainWindow):
         self.applied_camera_format = None
         self.format_supported = None
         self.callback_display_latencies.clear()
+        self.ui_frame_timings.clear()
         self.capabilities = {}
         self.update_exposure_controls()
         self.refresh_radius_readout()
@@ -664,6 +770,8 @@ class Window(QMainWindow):
         return self.source_generation
 
     def connect_demo(self):
+        self.bridge_paths = None
+        self.hotplug_suspended = True
         if self.source:
             self.source.close()
         generation = self.begin_source()
@@ -673,7 +781,7 @@ class Window(QMainWindow):
         self.apply_capabilities(source.capabilities)
         def receive(frame):
             self.recorder.offer(frame)
-            self.frames.put((generation, frame))
+            self.enqueue_frame(generation, frame)
         source.start(receive,
                      lambda message: self.signals.bridge_event.emit((generation, {"type": "error", "message": message})))
         self.source_label.setText("模拟光路 · 合成数据 · 不连接相机")
@@ -691,9 +799,15 @@ class Window(QMainWindow):
         report_path, _ = QFileDialog.getOpenFileName(self, "选择曝光预检报告（取消将只允许预览）", str(Path(profile).parent), "预检报告 (*.json)")
         self.connect_bridge(executable, profile, report_path)
 
-    def connect_bridge(self, executable, profile, report_path=None, preview_exposure_us=None, auto_preview_exposure=False):
+    def connect_bridge(self, executable, profile, report_path=None, preview_exposure_us=None, auto_preview_exposure=False, selected_source=None):
         """Connect using explicit local paths, with the same verification as the dialog."""
         old_source, self.source = self.source, None
+        self.bridge_paths = (Path(executable), Path(profile))
+        self.bridge_connecting = True
+        self.hotplug_pending = False
+        self.hotplug_suspended = False
+        self.hotplug_camera_input.hide()
+        self.hotplug_connect_button.hide()
         generation = self.begin_source()
         initial_format = self.desired_camera_format()
         if preview_exposure_us is not None:
@@ -718,6 +832,13 @@ class Window(QMainWindow):
                 if old_source:
                     old_source.close()
                 ensure_open()
+                connection_profile = Path(profile)
+                if selected_source is not None:
+                    values = json.loads(connection_profile.read_text(encoding='utf-8-sig'))
+                    values['sourceName'] = selected_source
+                    connection_profile = self.camera_settings_path.parent / 'cache' / f'connection-{generation}.json'
+                    connection_profile.parent.mkdir(parents=True, exist_ok=True)
+                    connection_profile.write_text(json.dumps(values, ensure_ascii=False), encoding='utf-8')
                 holder = []
                 def receive(message):
                     if message.get("type") == "frame" and holder:
@@ -725,12 +846,12 @@ class Window(QMainWindow):
                             frame = holder[0].read_frame(message["descriptor"])
                             if frame:
                                 self.recorder.offer(frame)
-                                self.frames.put((generation, frame))
+                                self.enqueue_frame(generation, frame)
                         except Exception as error:
                             self.signals.bridge_event.emit((generation, {"type": "error", "message": str(error)}))
                     else:
                         self.signals.bridge_event.emit((generation, message))
-                client = BridgeClient(Path(executable), Path(profile), receive)
+                client = BridgeClient(Path(executable), connection_profile, receive)
                 holder.append(client)
                 deadline = time.monotonic() + 60
                 while not client.capabilities and time.monotonic() < deadline and not self.closing:
@@ -744,6 +865,8 @@ class Window(QMainWindow):
                     client.synchronize_clock()
                 except RuntimeError:
                     pass  # Older bridges retain explicitly labelled wall-clock timing.
+                if "fixed_point_int32_v1" in client.capabilities.get("wire_encodings", []):
+                    client.command("set_transport", encoding="fixed_point_int32_v1")
                 # The new bridge already probes a stopped source before its
                 # first capability report. Avoid repeating full-array discovery
                 # on a preview connection; old/incomplete bridges still probe.
@@ -786,7 +909,7 @@ class Window(QMainWindow):
             except Exception as error:
                 if client:
                     client.close()
-                self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation})
+                self.signals.operation.emit({"kind": "error", "message": str(error), "generation": generation, "connection_error": True})
         self.pool.submit(connect)
 
     def apply_capabilities(self, capabilities):
@@ -806,6 +929,7 @@ class Window(QMainWindow):
     def restart_real_capture(self):
         if not isinstance(self.source, BridgeClient) or self.restarting:
             return
+        self.hotplug_suspended = False
         if self.pending_exposure or self.format_switching:
             self.log_message("相机控制尚未结束，请等待回读后再恢复采集")
             return
@@ -826,6 +950,7 @@ class Window(QMainWindow):
     def pause_real_capture(self):
         if not isinstance(self.source, BridgeClient):
             return
+        self.hotplug_suspended = True
         source, generation = self.source, self.source_generation
         def pause():
             try:
@@ -887,9 +1012,14 @@ class Window(QMainWindow):
             return
         kind = result["kind"]
         if kind == "connected":
+            self.bridge_connecting = False
+            self.hotplug_pending = False
+            self.bridge_ready_at = time.monotonic()
             self.source = result["source"]
+            self.set_preview_optimizations(self.preview_optimizations)
             self.apply_capabilities(self.source.capabilities)
             self.source_label.setText("BeamMic · " + str(self.source.capabilities.get("source", "相机")))
+            self.preferred_camera = self.source.capabilities.get('source')
             self.pause_button.setEnabled(True)
             self.request_camera_format()
         elif kind in ("camera_format", "initial_camera_format"):
@@ -957,6 +1087,28 @@ class Window(QMainWindow):
             self.exposure.pending_us = self.exposure.pending_epoch = None
             self.exposure.reset_scene("采集已恢复，等待新帧和曝光稳定")
             self.log_message("已恢复采集，等待新控制代次的有效帧")
+        elif kind == 'hotplug_scan':
+            self.hotplug_pending = False
+            self.hotplug_next_check = time.monotonic()+3
+            if not self.hotplug_input.isChecked() or self.hotplug_suspended:
+                return
+            candidates = sorted({name for name in result.get('report', {}).get('available_sources', [])
+                                 if name.casefold() not in ('beammaker', 'fileconsole')})
+            if result.get('error'):
+                self.source_label.setText('相机重连等待中：'+result['error'])
+            elif not candidates:
+                self.source_label.setText('未检测到CCD · 等待热插拔自动重连')
+            else:
+                selected = self.preferred_camera if self.preferred_camera in candidates else (candidates[0] if len(candidates) == 1 else None)
+                if selected:
+                    self.connect_bridge(*self.bridge_paths, selected_source=selected)
+                else:
+                    self.hotplug_camera_input.clear()
+                    self.hotplug_camera_input.addItems(candidates)
+                    self.hotplug_camera_input.show()
+                    self.hotplug_connect_button.show()
+                    self.source_label.setText('检测到多台CCD · 请在设置中选择并连接')
+                    self.hotplug_suspended = True
         elif kind == "installed":
             self.installing = False
             self.reload_plugins()
@@ -981,6 +1133,9 @@ class Window(QMainWindow):
             except (OSError, ValueError, TypeError) as error:
                 self.log_message("状态报告导出失败：" + str(error))
         elif kind == "error":
+            if result.get('connection_error'):
+                self.bridge_connecting = False
+                self.hotplug_next_check = time.monotonic()+3
             control_error = result.get("control_error", self.pending_exposure or self.restarting)
             self.pending_exposure = False
             self.installing = False
@@ -1013,6 +1168,9 @@ class Window(QMainWindow):
             return
         if self.last_frame and frame.frame_id <= self.last_frame.frame_id:
             return
+        ui_started = time.perf_counter_ns()
+        timing = {'frame_id': frame.frame_id, 'optimized': self.preview_optimizations,
+                  'mailbox_wait_ms': (ui_started-frame.metadata.get('ui_mailbox_put_perf_ns', ui_started))/1e6}
         self.last_render = now
         self.next_render = max(self.next_render + 1 / self.rate.current, now + .001)
         if self.coordinate_key is not None and frame.coordinate_key != self.coordinate_key:
@@ -1041,8 +1199,12 @@ class Window(QMainWindow):
                                       and self.control_report.get("coordinate_key") == frame.coordinate_key)
         self.last_frame_ns = time.monotonic_ns()
         self.received_rate.add(frame.frame_id)
+        image_started = time.perf_counter_ns()
+        timing['state_prepare_ms'] = (image_started-ui_started)/1e6
         self.view.set_image(frame)
         self.update_display_status()
+        overlay_started = time.perf_counter_ns()
+        timing['image_prepare_ms'] = (overlay_started-image_started)/1e6
         if self.last_fit:
             reference_ns = self.last_good_fit_ns if not self.last_fit.valid and self.last_good_fit else self.last_fit_ns
             age = max(0, (time.monotonic_ns() - reference_ns) / 1e9)
@@ -1051,6 +1213,7 @@ class Window(QMainWindow):
         preview_control = bool(isinstance(frame, PreviewFrame) and isinstance(self.source, BridgeClient)
                                and self.capabilities.get("exposure_control"))
         exposure_started = time.perf_counter()
+        timing['overlay_jobs_ms'] = (time.perf_counter_ns()-overlay_started)/1e6
         if self.pending_exposure:
             # A manual write may still be in flight when auto is re-enabled.
             # Do not create an unsubmitted auto request while that worker owns
@@ -1060,7 +1223,8 @@ class Window(QMainWindow):
             request = self.exposure.inspect_preview(frame)
         else:
             request = self.exposure.inspect(frame) if self.source and self.capture_ready else None
-        self.exposure_times_ms.append((time.perf_counter()-exposure_started)*1000)
+        timing['exposure_check_ms'] = (time.perf_counter()-exposure_started)*1000
+        self.exposure_times_ms.append(timing['exposure_check_ms'])
         if not self.capture_ready and not preview_control:
             self.exposure.invalidate("仅预览：需通过当前配置的曝光预检")
         if request is not None and self.source and not self.pending_exposure and (self.capture_ready or preview_control):
@@ -1084,9 +1248,18 @@ class Window(QMainWindow):
         self.refresh_exposure_status()
         self.update_exposure_controls()
         self.refresh_radius_readout()
+        timing['tick_finished_perf_ns'] = time.perf_counter_ns()
+        timing['tick_ms'] = (timing['tick_finished_perf_ns']-ui_started)/1e6
+        timing['status_control_ms'] = max(0., timing['tick_ms']-sum(timing[k] for k in (
+            'state_prepare_ms', 'image_prepare_ms', 'overlay_jobs_ms', 'exposure_check_ms')))
+        self.ui_frame_timings.append(timing)
 
     def painted(self, identity):
         if self.last_frame and identity == self.last_frame.frame_id:
+            if self.ui_frame_timings and self.ui_frame_timings[-1]['frame_id'] == identity:
+                timing = self.ui_frame_timings[-1]
+                timing['post_tick_to_paint_ms'] = (time.perf_counter_ns()-timing['tick_finished_perf_ns'])/1e6
+                timing['mailbox_to_paint_ms'] = timing['mailbox_wait_ms']+timing['tick_ms']+timing['post_tick_to_paint_ms']
             self.display_rate.add(identity)
             host_latency = (time.monotonic_ns() - self.last_frame.received_ns) / 1e6
             received_perf = self.last_frame.metadata.get("transport_received_perf_ns")
@@ -1174,6 +1347,7 @@ class Window(QMainWindow):
                     plugin.publish(descriptor, fit)
 
     def update_status(self):
+        self.poll_hotplug()
         self.update_exposure_controls()
         self.refresh_exposure_status()
         self.refresh_radius_readout()
@@ -1183,6 +1357,8 @@ class Window(QMainWindow):
                                   f"显示 {self.display_rate.fps:.1f} FPS · 收帧→显示 P95 {latency:.1f} ms · 当前目标 {self.rate.current:g}")
         if self.callback_display_latencies:
             self.metrics_label.setText(self.metrics_label.text() + f" · SDK回调→显示估计 P95 {np.percentile(self.callback_display_latencies, 95):.1f} ms")
+        self.detail_metrics.setText(self.metrics_label.text())
+        self.metrics_label.setText(f"{label} · 显示 {self.display_rate.fps:.1f} FPS · 定位 {self.processed_rate.fps:.2f} Hz · 收帧→显示 P95 {latency:.1f} ms")
         # Fitting has its own latest-frame mailbox; slow analysis must not throttle preview.
         render_latency = float(np.percentile(self.view.render_times_ms, 95)) if self.view.render_times_ms else 0
         observed = (self.rate.current if self.preview_priority_input.isChecked() and render_latency <= 200
@@ -1210,6 +1386,7 @@ class Window(QMainWindow):
             if age > 2:
                 self.view.overlays(None, [shape for shapes in self.overlays.values() for shape in shapes])
             self.update_circle_button()
+        self.refresh_plugin_readiness()
 
     def update_circle_button(self):
         fixed = self.view.fixed_fit is not None
@@ -1489,7 +1666,7 @@ class Window(QMainWindow):
         return self.camera_settings.format_for_mode(self.mode.currentIndex() == 0)
 
     def change_camera_settings(self, enabled):
-        self.camera_settings = CameraSettings(bool(enabled))
+        self.camera_settings = replace(self.camera_settings, measurement_full_frame=bool(enabled))
         try:
             self.camera_settings.save(self.camera_settings_path)
         except OSError as error:
@@ -1497,6 +1674,54 @@ class Window(QMainWindow):
         if not isinstance(self.source, BridgeClient):
             self.camera_format_label.setText("测量模式使用全幅 · 实机连接后生效" if enabled else "默认2×2 binning · 保留完整视野")
         self.request_camera_format()
+
+    def change_hotplug(self, enabled):
+        self.camera_settings = replace(self.camera_settings, hotplug_enabled=bool(enabled))
+        try:
+            self.camera_settings.save(self.camera_settings_path)
+        except OSError as error:
+            self.log_message('热插拔设置保存失败：'+str(error))
+        if enabled:
+            self.hotplug_suspended = False
+        self.hotplug_next_check = 0.
+
+    def connect_detected_camera(self):
+        selected = self.hotplug_camera_input.currentText()
+        if selected and self.bridge_paths and not self.bridge_connecting:
+            self.connect_bridge(*self.bridge_paths, selected_source=selected)
+
+    def poll_hotplug(self):
+        if (self.closing or not self.bridge_paths or not self.hotplug_input.isChecked()
+                or self.hotplug_suspended or self.hotplug_pending or self.bridge_connecting
+                or self.pending_exposure or self.format_switching):
+            return
+        now = time.monotonic()
+        if now < self.hotplug_next_check:
+            return
+        if self.source is not None:
+            alive = self.source.process.poll() is None
+            if alive and ((self.last_frame_ns and time.monotonic_ns()-self.last_frame_ns < 3_000_000_000)
+                          or (not self.last_frame_ns and now-self.bridge_ready_at < 15)):
+                return
+        old_source, self.source = self.source, None
+        self.hotplug_pending = True
+        generation = self.begin_source()
+        self.source_label.setText('相机数据中断 · 正在后台检测并重连')
+        self.view.selection = None
+        self.view.overlays(None, [])
+        self.reset_interactive('相机连接改变，旧测量已清空；请重新测量')
+        executable, profile = self.bridge_paths
+        def discover():
+            result = {'kind':'hotplug_scan', 'generation':generation}
+            try:
+                if old_source:
+                    old_source.close()
+                if not self.closing:
+                    result['report'] = BridgeClient.discover(executable, profile)
+            except Exception as error:
+                result['error'] = str(error)
+            self.signals.operation.emit(result)
+        self.pool.submit(discover)
 
     def request_camera_format(self):
         if not isinstance(self.source, BridgeClient) or self.closing or self.format_switching or self.format_supported is False:
@@ -1561,6 +1786,14 @@ class Window(QMainWindow):
         for identity, item in self.store.read()["plugins"].items():
             if item["manifest"].get("sdk_version") != 2:
                 continue
+            bundled = self.catalog.get(identity)
+            if bundled:
+                try:
+                    if Version(bundled["manifest"]["version"]) > Version(item["manifest"]["version"]):
+                        continue
+                except InvalidVersion:
+                    self.log_message(f"插件 {identity} 版本格式无效，使用内置版本。")
+                    continue
             self.catalog[identity] = {"manifest": item["manifest"], "directory": self.store.root / item["path"], "builtin": False}
         selected = self.plugin_list.currentItem().data(Qt.ItemDataRole.UserRole) if self.plugin_list.currentItem() else None
         self.plugin_list.clear()
@@ -1589,16 +1822,18 @@ class Window(QMainWindow):
             self.log_message("正在更新共享环境，请稍后启用插件。")
             return False
         item = self.catalog[identity]
-        if identity in self.plugin_panels and (not self.source or not self.capture_ready):
-            self.log_message("交互测量需要先连接模拟光路或通过曝光预检的 BeamMic 相机。")
-            return False
         if item["manifest"].get("kind") == "interactive" and self.interactive:
             self.log_message("已有引导任务运行，请先停用该任务。")
             return False
         if identity in self.plugin_panels and isinstance(self.source, Simulator):
             self.source.waist_mode = identity == "waist"
-            self.source.level_mode = identity == "level"
-            self.level_demo.setVisible(identity == "level")
+            self.source.level_mode = identity in ("level", "collimation")
+            self.source.double_height_mode = identity == "double_height"
+            self.double_height_demo.setVisible(identity == "double_height")
+            self.level_demo.setVisible(identity in ("level", "collimation"))
+            if identity in ("level", "collimation"):
+                self.plugin_panels[identity].widget().layout().insertWidget(4, self.level_demo)
+                self.level_demo.show()
             self.exposure.invalidate("切换模拟测量光路，等待新帧")
         try:
             if (self.store.read()["environment"] and self.store.read().get("sdk_version") == 2
@@ -1618,10 +1853,12 @@ class Window(QMainWindow):
             self.plugins[identity] = plugin
             if item["manifest"].get("kind") == "interactive":
                 self.interactive = identity
-                self.measurement_mode()
+                if identity not in self.plugin_panels:
+                    self.measurement_mode()
             self.reload_plugins()
             if identity in self.plugin_panels:
                 self.tabs.setCurrentWidget(self.plugin_panels[identity])
+            self.refresh_plugin_readiness()
             return True
         except Exception as error:
             self.log_message(str(error))
@@ -1642,10 +1879,13 @@ class Window(QMainWindow):
             panel = self.plugin_panels[identity]
             panel.set_event({"title": panel.default_title+"已停用", "text": "测量数据已释放；重新启用后从设置开始。",
                              "actions": [{"id": "activate", "label": "启用"+panel.default_title+"插件"}]})
+            panel.set_measurement_status("")
             if isinstance(self.source, Simulator):
                 self.source.waist_mode = False
                 self.source.level_mode = False
+                self.source.double_height_mode = False
             self.level_demo.hide()
+            self.double_height_demo.hide()
         self.reload_plugins()
 
     def disable_selected(self):
@@ -1726,6 +1966,60 @@ class Window(QMainWindow):
     def waist_action(self, action, values):
         self.panel_action("waist", action, values)
 
+    def measurement_blockers(self):
+        """Explain the existing quantitative contract without promoting preview data."""
+        if not self.source:
+            return ["未连接相机或模拟光路"]
+        reasons = []
+        frame = self.last_frame
+        if frame is None:
+            reasons.append("尚未收到当前相机的新图像")
+        elif not self.last_frame_ns or time.monotonic_ns() - self.last_frame_ns > 2_000_000_000:
+            reasons.append("超过2秒没有新图像，请恢复采集")
+        if self.format_switching:
+            reasons.append("采集格式正在切换，需重新完成曝光预检")
+        if self.restarting or self.camera_phase == "paused":
+            reasons.append("采集尚未恢复，请点击“开始采集／刷新预检”")
+        capabilities = self.capabilities
+        if (not self.capture_ready or (frame is not None
+                and (not frame.exposure_verified or not frame.saturation_verified))):
+            if isinstance(frame, PreviewFrame) or capabilities.get("profile_verified") is False:
+                reasons.append("实时新帧来源与回调一致性尚未验证")
+            if not (frame.exposure_verified if frame else capabilities.get("exposure_verified")):
+                reasons.append("逐帧曝光关联尚未验证")
+            if not (frame.saturation_verified if frame else capabilities.get("saturation_verified")):
+                reasons.append("饱和量程尚未验证")
+            if not capabilities.get("simulated"):
+                report = self.control_report or {}
+                if (report.get("source") != capabilities.get("source")
+                        or report.get("assembly_version") != capabilities.get("assembly_version")
+                        or frame is None or report.get("coordinate_key") != frame.coordinate_key
+                        or not self.control_report):
+                    reasons.append("缺少匹配当前相机和采集格式的曝光预检报告")
+                if not (capabilities.get("exposure_control") and capabilities.get("exposure_owned")):
+                    reasons.append("正式测量的曝光控制尚未就绪")
+            if not reasons:
+                reasons.append("定量测量接口尚未就绪")
+        return reasons
+
+    def refresh_plugin_readiness(self):
+        reasons = self.measurement_blockers()
+        message = ("可设置参数；暂不能开始记录：\n• " + "\n• ".join(reasons)) if reasons else ""
+        for identity, panel in self.plugin_panels.items():
+            panel.set_measurement_status(message if identity in self.plugins else "")
+
+    def allow_plugin_record(self, identity):
+        reasons = self.measurement_blockers()
+        if not reasons:
+            return True
+        self.refresh_plugin_readiness()
+        panel = self.plugin_panels.get(identity)
+        name = panel.default_title if panel else identity
+        message = name + "记录未开始：" + "；".join(reasons) + "。参数已保留。"
+        self.capture_label.setText(message)
+        self.log_message(message)
+        return False
+
     def allow_guidance_action(self, action):
         if action not in ("confirm_near", "confirm_far"):
             return True
@@ -1741,25 +2035,33 @@ class Window(QMainWindow):
             self.source.level_position_mm = self.level_position.value()
             self.source.level_focus = self.level_focus.value()
             self.exposure.invalidate("模拟位置／调焦改变，等待新帧")
-            if changed_focus and "level" in self.plugins:
-                self.panel_action("level", "coupler_changed", {})
+            if changed_focus and "collimation" in self.plugins:
+                self.panel_action("collimation", "coupler_changed", {})
 
     def level_sim_mirror(self, direction):
         if isinstance(self.source, Simulator) and self.source.level_mode:
             self.source.level_tilt += direction*.00002
 
+    def double_height_sim_mirror(self, direction):
+        if isinstance(self.source, Simulator) and self.source.double_height_mode:
+            index = 1 if self.double_height_mirror.currentIndex() == 0 else 0
+            self.source.double_height_kicks[index] += direction*.0003
+
     def panel_action(self, identity, action, values):
         panel = self.plugin_panels[identity]
         if action == "activate":
-            if not self.source or not self.capture_ready:
-                panel.text.setPlainText("请先连接模拟光路或通过曝光预检的 BeamMic 相机。")
-                return
             if self.activate(identity):
                 self.tabs.setCurrentWidget(panel)
             return
         plugin = self.plugins.get(identity)
         if plugin is None or self.interactive != identity:
             return
+        if action in ("record", "confirm_near", "confirm_far"):
+            if not self.allow_plugin_record(identity):
+                return
+            self.measurement_mode()
+            if not self.allow_plugin_record(identity):
+                return
         if not self.allow_guidance_action(action):
             return
         if action in ("reset", "coupler_changed"):
@@ -1768,7 +2070,17 @@ class Window(QMainWindow):
         if identity == "waist" and action == "record" and isinstance(self.source, Simulator):
             self.source.waist_position_mm = float(values.get("z_mm", 0))
             self.exposure.invalidate("模拟相机位置改变，等待新曝光稳定")
-        if identity == "level" and action == "record" and isinstance(self.source, Simulator):
+        if identity == "double_height" and isinstance(self.source, Simulator):
+            state = self.plugin_states.get(identity, {}).get("data", {})
+            settings = state.get("settings", {})
+            stage = state.get("stage")
+            if action in ("record", "at_far"):
+                self.source.double_height_spacing_mm = settings.get("mirror_spacing_mm", 280)
+                self.source.double_height_reference = stage == "reference"
+                far = action == "at_far" or stage in ("far", "verify_far")
+                self.source.double_height_position_mm = settings.get("ccd2_mm" if far else "ccd1_mm", 1020 if far else 220)
+                self.exposure.invalidate("模拟光束／CCD位置改变，等待新帧稳定")
+        if identity in ("level", "collimation") and action == "record" and isinstance(self.source, Simulator):
             state = self.plugin_states.get(identity, {}).get("data", {})
             stage = state.get("stage")
             settings = state.get("settings", {})
@@ -1777,7 +2089,7 @@ class Window(QMainWindow):
             elif stage == "level_return":
                 z = settings.get("near_mm", 100)
             elif stage == "level_capture":
-                z = settings.get("near_mm", 100) if not state.get("level_near_recorded") else settings.get("far_mm", 900)
+                z = settings.get("near_mm", 100) if not state.get("level_near_recorded") else settings.get("far_mm", 100*settings.get("distance_ratio", 9))
             else:
                 z = self.source.level_position_mm
             self.level_position.setValue(z)
@@ -1806,6 +2118,7 @@ class Window(QMainWindow):
             self.plugin_states[identity] = event
             if identity in self.plugin_panels:
                 self.plugin_panels[identity].set_event(event)
+                self.refresh_plugin_readiness()
             if identity == self.interactive:
                 self.guidance_title.setText(event.get("title", "操作引导"))
                 self.guidance_text.setText(event.get("text", ""))
@@ -1816,10 +2129,10 @@ class Window(QMainWindow):
         elif kind == "overlay":
             self.overlays[identity] = event.get("shapes", [])[:100]
         elif kind == "measurement_mode" and (identity == self.interactive or not self.interactive):
-            self.measurement_mode()
+            if identity not in self.plugin_panels:
+                self.measurement_mode()
         elif kind == "measurement_request":
-            if not self.capture_ready or self.last_frame is None:
-                self.log_message("定量测量接口尚未就绪。")
+            if not self.allow_plugin_record(identity):
                 return
             if self.capture or (self.interactive and identity != self.interactive):
                 self.log_message("已有测量／引导任务，请等待。")
@@ -1864,6 +2177,10 @@ class Window(QMainWindow):
                                       "note": "Display only; numerical frames, exposure and fits are unchanged"}
         report["exposure_policy"] = vars(self.exposure.policy)
         report["exposure_state"] = vars(self.exposure.state)
+        report["auto_exposure_decisions"] = list(self.exposure.history)
+        report["preview_ui_optimization"] = {'enabled': self.preview_optimizations,
+                                             'recent_frames': list(self.ui_frame_timings),
+                                             'presence_worker': self.preview_presence_worker.diagnostics()}
         report["camera_phase"] = self.camera_phase
         report["last_control_error"] = self.last_control_error
         report["recent_control_events"] = list(self.control_history)
@@ -1914,6 +2231,8 @@ class Window(QMainWindow):
         self.tick_timer.stop()
         self.status_timer.stop()
         self.analyzer_stop.set()
+        self.frames.set_notify(None)
+        self.preview_presence_worker.close()
         self.recorder.notify = lambda status: None
         self.recorder.stop(wait=True)
         self.store.cancel_event.set()
@@ -1951,6 +2270,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="beamic pro 光学实验助手")
     parser.add_argument("--demo", action="store_true", help="使用内存模拟光路")
     parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--fps", type=float, default=20., help="目标取图帧率（1～500）；实际速率以设备和SDK能力为准")
     parser.add_argument("--localization-interval", type=float, default=1., help="定位启动间隔（秒）；0为连续，预览独立运行")
     parser.add_argument("--bridge", type=Path, help="启动后连接的本机桥接程序")
     parser.add_argument("--profile", type=Path, help="与 --bridge 配套的设备配置，未知能力仍只允许预览")
@@ -1961,11 +2281,14 @@ def main(argv=None):
     configure_application(application)
     if not 0 <= args.localization_interval <= 60:
         parser.error("定位间隔须在0到60秒之间")
+    if not 1 <= args.fps <= 500:
+        parser.error("目标取图帧率须在1到500之间")
     if bool(args.bridge) != bool(args.profile) or (args.demo and args.bridge):
         parser.error("--bridge 与 --profile 须同时指定，且不能与 --demo 同时使用")
     if args.preview_exposure_us is not None and (not args.bridge or args.preview_exposure_us < 0):
         parser.error("预览曝光须与 --bridge 配套，并且不小于0")
     window = Window(args.data_dir, args.demo, args.localization_interval)
+    window.fps_input.setValue(args.fps)
     window.show()
     if args.bridge:
         QTimer.singleShot(0, lambda: window.connect_bridge(args.bridge, args.profile, preview_exposure_us=args.preview_exposure_us,

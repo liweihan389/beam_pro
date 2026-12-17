@@ -99,6 +99,7 @@ class PluginPanel(QScrollArea):
         layout.addWidget(self.text)
         self.form_widget = QWidget()
         self.form = QFormLayout(self.form_widget)
+        self.form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.form.setContentsMargins(0, 0, 0, 0)
         self.controls = {}
         self.schema = None
@@ -108,6 +109,13 @@ class PluginPanel(QScrollArea):
         self.buttons_layout.setContentsMargins(0, 0, 0, 0)
         self.buttons = {}
         layout.addWidget(self.buttons_widget)
+        # Host readiness is independent of plugin messages and form schemas.
+        self.measurement_status = QLabel()
+        self.measurement_status.setWordWrap(True)
+        self.measurement_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.measurement_status.setStyleSheet('color:#ffbc75')
+        self.measurement_status.hide()
+        layout.addWidget(self.measurement_status)
         self.table = QTableWidget()
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
@@ -128,6 +136,10 @@ class PluginPanel(QScrollArea):
     def values(self):
         return {key: control.isChecked() if isinstance(control, QCheckBox) else control.value()
                 for key, control in self.controls.items()}
+
+    def set_measurement_status(self, message):
+        self.measurement_status.setText(message)
+        self.measurement_status.setVisible(bool(message))
 
     def set_event(self, event):
         self.title.setText(str(event.get('title', self.default_title)))

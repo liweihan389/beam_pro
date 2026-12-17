@@ -58,7 +58,7 @@ def test_preview_increment_is_not_assumed_to_be_a_hardware_lattice():
 def test_preview_holds_unsaturated_quantized_level_and_resets_for_new_beam():
     controller=ExposureController()
     controller.minimum_us,controller.step_us=14.,391.
-    assert controller.inspect_preview(preview(1,exposure=78.,amplitude=6000)) < 78
+    assert controller.inspect_preview(preview(1,exposure=78.,amplitude=4050)) < 78
     controller.acknowledge_preview(67.,2,2,now=0)
     for identity in range(2,7):
         controller.inspect_preview(preview(identity,exposure=67.,epoch=2,generation=2,amplitude=3300),now=1)
@@ -129,8 +129,13 @@ def test_preview_support_cache_keeps_per_frame_dark_and_clipping_protection(monk
         assert calls==[1,2,3,5]
         request=controller.inspect_preview(preview(6,amplitude=changed_amplitude))
         assert not controller.state.stable
-        assert request is not None
-        assert request < 1000 if changed_amplitude else request > 1000
+        if changed_amplitude:
+            assert request is not None and request < 1000
+        else:
+            assert request is None  # A single dark frame pauses measurement, not a 50 ms jump.
+            for identity in (7, 8):
+                request = controller.inspect_preview(preview(identity, amplitude=0))
+            assert 1000 < request <= 2000
 
 
 def test_peak_and_saturation_are_global_even_with_manual_selection():

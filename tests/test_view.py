@@ -7,6 +7,30 @@ def tagged(view, name):
     return [item for item in view.items if item.data(0) == name]
 
 
+def test_overlay_reuse_keeps_geometry_and_hides_expired_items(application, good_fit):
+    view = BeamView()
+    try:
+        view.overlays(good_fit)
+        view.set_fit_freshness(False, .1)
+        original = list(view.items)
+        view.set_fit_freshness(False, .2)
+        assert view.items == original
+        assert '0.20' in tagged(view, 'stale_fit')[0].toPlainText()
+        view.set_fit_freshness(False, 3)
+        assert not view.items
+        assert not any(item.isVisible() for item in original)
+        view.overlays(good_fit)
+        view.set_fit_freshness(True, 0)
+        view.toggle_fixed_circle()
+        view.set_fixed_editable(True)
+        handle = tagged(view, 'reference_resize_handle')[0]
+        assert handle.isVisible()
+        view.clear_image()
+        assert not view.items and not handle.isVisible()
+    finally:
+        view.close()
+
+
 def test_reference_center_and_connection_use_correct_geometrical_points(
     application, good_fit
 ):

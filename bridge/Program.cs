@@ -68,6 +68,8 @@ namespace BeamicPro.Bridge
         private readonly object sdkLock = new object();
         private readonly SnapshotGate gate = new SnapshotGate();
         private readonly SnapshotMailbox mailbox = new SnapshotMailbox();
+        private readonly VendorAccess.Reader sdk = new VendorAccess.Reader();
+        private readonly OwnedRasterPool rasterBuffers = new OwnedRasterPool();
         private readonly object reportLock = new object();
         private readonly AutoResetEvent newFrame = new AutoResetEvent(false);
         private readonly TextWriter output;
@@ -108,6 +110,10 @@ namespace BeamicPro.Bridge
         private string losslessFailure;
         private string automationSha256, losslessContext;
         private double rawGetMs, reconstructMs, scalarCheckMs, referenceCheckMs;
+        private double rawGetterMs, rawOwnedCopyMs;
+        private bool discoveryOnly;
+        private bool normalizedIntegerTransport;
+        private int? readNormalizationDivisor;
         private CameraFormats formats;
 
         public Bridge(DeviceProfile profile, TextWriter output) { this.profile = profile; this.output = output; }
@@ -119,15 +125,12 @@ namespace BeamicPro.Bridge
 
         private object PathValue(string path)
         {
-            return VendorAccess.Value(app, path);
+            return sdk.Value(app, path);
         }
 
         private object Invoke(object target, string name, params object[] arguments)
         {
-            var method = target.GetType().GetMethods().Concat(target.GetType().GetInterfaces().SelectMany(i => i.GetMethods()))
-                .FirstOrDefault(m => m.Name == name && m.GetParameters().Length == arguments.Length);
-            if (method == null) throw new MissingMethodException(target.GetType().FullName, name);
-            return method.Invoke(target, arguments);
+            return sdk.Call(target, name, arguments);
         }
 
         private object Egb(string method, double? value = null)
@@ -142,20 +145,19 @@ namespace BeamicPro.Bridge
         }
 
         private static double Number(object value) => Convert.ToDouble(value, CultureInfo.InvariantCulture);
-        private bool Verified {
-            get {
+        private bool Verified => IsVerified(PathValue);
+        private bool IsVerified(Func<string, object> read) {
                 try {
                     return profile.verifiedForAssemblyVersion == verifiedVersion && !String.IsNullOrEmpty(verifiedVersion)
                         && profile.verifiedBinning == (formats?.Factor ?? 1)
                         && !String.IsNullOrEmpty(profile.verifiedForSource)
-                        && profile.verifiedForSource == Convert.ToString(PathValue("DataSource.DataSource"), CultureInfo.InvariantCulture)
+                        && profile.verifiedForSource == Convert.ToString(read("DataSource.DataSource"), CultureInfo.InvariantCulture)
                         && profile.verifiedBitsPerPixel > 0
                         && profile.callbackSnapshotVerified && profile.liveSourceVerified && profile.threadModelVerified
-                        && Convert.ToInt32(PathValue(profile.bitsPerPixelPath)) == profile.verifiedBitsPerPixel
+                        && Convert.ToInt32(read(profile.bitsPerPixelPath)) == profile.verifiedBitsPerPixel
                         && !String.IsNullOrEmpty(profile.gammaPath)
-                        && Math.Abs(Number(PathValue(profile.gammaPath)) - 1) < 0.000001;
+                        && Math.Abs(Number(read(profile.gammaPath)) - 1) < 0.000001;
                 } catch { return false; }
-            }
         }
         private static bool Finite(double value) => !Double.IsNaN(value) && !Double.IsInfinity(value);
         private static double UnitMultiplier(string value)
@@ -169,8 +171,9 @@ namespace BeamicPro.Bridge
             }
         }
 
-        public void Start()
+        public void Start(bool discoverOnly = false)
         {
+            discoveryOnly = discoverOnly;
             var directory = profile.beamMicDirectory;
             if (!Directory.Exists(directory)) throw new DirectoryNotFoundException("BeamMic installation not found: " + directory);
             AppDomain.CurrentDomain.AssemblyResolve += (sender, args) => {
@@ -187,8 +190,15 @@ namespace BeamicPro.Bridge
             var type = assemblies.SelectMany(a => a.GetTypes()).FirstOrDefault(t => t.Name == "AutomatedBeamMic");
             if (type == null) throw new TypeLoadException("AutomatedBeamMic is not exposed by these assemblies");
             var startup = Stopwatch.StartNew();
-            app = Activator.CreateInstance(type, profile.instanceName, profile.showVendorGui);
+            app = Activator.CreateInstance(type,
+                discoverOnly ? "BeamicDiscovery-" + Guid.NewGuid().ToString("N") : profile.instanceName,
+                !discoverOnly && profile.showVendorGui);
             double instanceStartupMs = startup.Elapsed.TotalMilliseconds;
+            if (discoverOnly) {
+                Emit(new { type = "sources", source = SafeValue("DataSource.DataSource"),
+                    available_sources = AvailableSources(), instance_startup_ms = instanceStartupMs });
+                return; // No raster getter, start/stop, format or exposure access.
+            }
             SelectConfiguredSource();
             formats = new CameraFormats(app, profile);
             // Before event subscription, establish a stable state for discovery.
@@ -209,8 +219,10 @@ namespace BeamicPro.Bridge
                 ["saturation_verified"] = Verified && profile.saturationVerified && profile.fullScale > 0,
                 ["exposure_verified"] = Verified && profile.frameExposureVerified && profile.frameExposureToUs > 0,
                 ["numeric_images"] = false, ["frame_ids"] = false, ["ready"] = false,
-                ["members"] = DiscoverMembers(), ["diagnostics"] = Diagnostics(),
+                ["members"] = DiscoverMembers(false), ["diagnostics"] = DiagnosticsCore(false),
                 ["preview_only"] = true,
+                ["wire_encodings"] = new[] { "identity", "fixed_point_int32_v1" },
+                ["sdk_access_modes"] = new[] { "legacy_reflection", "cached_bindings_v1" },
                 ["instance_startup_ms"] = instanceStartupMs, ["vendor_gui"] = profile.showVendorGui,
                 ["camera_format"] = formats.Report(),
                 ["note"] = "Snapshots are owned within callbacks. Software sequences are not hardware frame IDs; live provenance, callback and exposure contracts still require verification."
@@ -263,12 +275,13 @@ namespace BeamicPro.Bridge
             if (!Equals(profile.sourceName, PathValue("DataSource.DataSource")))
                 throw new InvalidOperationException("Camera selection readback differs from configured source");
         }
-        private Dictionary<string, string[]> DiscoverMembers()
+        private Dictionary<string, string[]> DiscoverMembers(bool includeRaster = true)
         {
             var result = new Dictionary<string, string[]>();
             foreach (var name in new[] { "", profile.framePath, "FrameInfoResults", "FrameBuffer", "EGB", "Calibration", "DataSource",
                 "ResultsPriorityFrame.FrameData", "ResultsPriorityFrame.CalibratedData", "ResultsPriorityFrame.Calibration", "OpticalScale" })
             {
+                if (!includeRaster && (name.EndsWith(".FrameData") || name.EndsWith(".CalibratedData"))) continue;
                 try {
                     var target = name == "" ? app : PathValue(name);
                     result[name] = target.GetType().GetProperties().Concat(target.GetType().GetInterfaces().SelectMany(t => t.GetProperties()))
@@ -277,12 +290,14 @@ namespace BeamicPro.Bridge
             }
             return result;
         }
-        private object Diagnostics()
+        private object Diagnostics() => DiagnosticsCore(true);
+        private object DiagnosticsCore(bool includeRaster)
         {
             var paths = new[] { profile.framePath, profile.imagePath, profile.widthPath, profile.heightPath,
                 profile.idPath, profile.frameExposurePath, profile.bitsPerPixelPath, profile.gammaPath,
                 "ResultsPriorityFrame.HasData", "ResultsPriorityFrame.CalibratedData", "ResultsPriorityFrame.FrameData", "ResultsPriorityFrame.BaseLineOffset",
                 "Calibration.Status", "DataSource.Status" }.Concat(profile.coordinatePaths ?? new string[0]);
+            if (!includeRaster) paths = paths.Where(p => p != profile.imagePath && !p.EndsWith(".FrameData") && !p.EndsWith(".CalibratedData"));
             return new {
                 fields = VendorAccess.Describe(app, paths),
                 methods = VendorAccess.Methods(app, new[] { profile.framePath, "FrameBuffer", "EGB", "DataSource", "Calibration" }),
@@ -292,6 +307,8 @@ namespace BeamicPro.Bridge
                 accepted_snapshots = acceptedSnapshots, rate_skipped = rateSkipped, gate_skipped = gateSkipped,
                 replaced_pending = mailbox.Replaced, snapshot_errors = snapshotErrors,
                 callback_ms = lastCallbackMs, copy_ms = lastCopyMs, publish_ms = lastPublishMs,
+                sdk_access_mode = sdk.Optimized ? "cached_bindings_v1" : "legacy_reflection",
+                owned_raster_buffers = rasterBuffers.Report(),
                 lossless_frame_data = new { enabled = profile.losslessFrameData && !losslessDisabled,
                     full_frame_comparisons = losslessCompared, failure = losslessFailure,
                     automation_sha256 = automationSha256,
@@ -308,36 +325,51 @@ namespace BeamicPro.Bridge
         }
         private object FrameValue(object frame, string path) {
             string prefix = profile.framePath + ".";
-            return path.StartsWith(prefix, StringComparison.Ordinal) ? VendorAccess.Value(frame, path.Substring(prefix.Length)) : PathValue(path);
+            return path.StartsWith(prefix, StringComparison.Ordinal) ? sdk.Value(frame, path.Substring(prefix.Length)) : PathValue(path);
         }
 
-        private Array ReadPixels(object frame, Func<string, object> readFrame, int width, int height, string sourceName, out bool owned) {
+        private Array ReadPixels(object frame, Func<string, object> readFrame, int width, int height, string sourceName, out bool owned, out RasterLease lease) {
             owned = false;
+            lease = null;
+            readNormalizationDivisor = null;
+            rawGetMs = rawGetterMs = rawOwnedCopyMs = reconstructMs = scalarCheckMs = referenceCheckMs = 0;
             if (!profile.losslessFrameData || losslessDisabled || profile.imagePath != profile.framePath + ".DoubleData"
                 || profile.losslessAssemblyVersion != verifiedVersion || String.IsNullOrEmpty(profile.losslessAutomationSha256)
                 || !String.Equals(profile.losslessAutomationSha256, automationSha256, StringComparison.OrdinalIgnoreCase))
                 return readFrame(profile.imagePath) as Array;
+            RasterLease rented = null;
             try {
                 long started = Stopwatch.GetTimestamp();
                 string context = sourceName + "|" + width + "x" + height + "|" + Interlocked.Read(ref controlGeneration);
                 if (context != losslessContext) { losslessContext = context; losslessCompared = 0; }
                 // Public SDK methods only. Copy the exact integer buffer within the callback.
                 var source = readFrame(profile.framePath + ".FrameData") as int[];
-                var raw = (int[])NativeRaster.Own(source, width, height);
+                long getterFinished = Stopwatch.GetTimestamp();
+                int[] raw;
+                if (sdk.Optimized) { rented = rasterBuffers.Copy(source, width, height); raw = rented.Pixels; }
+                else raw = (int[])NativeRaster.Own(source, width, height);
                 long rawReady = Stopwatch.GetTimestamp();
+                rawGetterMs = NativeRaster.Ms(getterFinished - started);
+                rawOwnedCopyMs = NativeRaster.Ms(rawReady - getterFinished);
                 rawGetMs = NativeRaster.Ms(rawReady - started);
                 int index = Array.FindIndex(raw, value => value != 0);
                 if (index < 0) return readFrame(profile.imagePath) as Array;
                 Func<int, double> sample = i => Number(Invoke(frame, "SingleDoubleData", (uint)(i % width), (uint)(i / width)));
-                var reconstructed = NativeRaster.Reconstruct(raw, index, sample(index), out var divisor);
+                double firstSample = sample(index);
+                int divisor = NativeRaster.NormalizationDivisor(raw, index, firstSample);
+                bool compare = losslessCompared < Math.Max(5, profile.losslessValidationFrames);
+                // With a negotiated decoder, retain the callback-owned integers.
+                // Expand only for the initial full-array comparisons or legacy hosts.
+                var reconstructed = compare || !normalizedIntegerTransport
+                    ? NativeRaster.Reconstruct(raw, index, firstSample, out divisor) : null;
                 long reconstructedAt = Stopwatch.GetTimestamp();
                 reconstructMs = NativeRaster.Ms(reconstructedAt - rawReady);
                 foreach (int i in new[] { raw.Length / 2, raw.Length - 1 })
-                    if (BitConverter.DoubleToInt64Bits(reconstructed[i]) != BitConverter.DoubleToInt64Bits(sample(i)))
+                    if (BitConverter.DoubleToInt64Bits((double)raw[i] / divisor) != BitConverter.DoubleToInt64Bits(sample(i)))
                         throw new InvalidOperationException("Public frame samples changed or normalization differs");
                 long checkedAt = Stopwatch.GetTimestamp();
                 scalarCheckMs = NativeRaster.Ms(checkedAt - reconstructedAt);
-                if (losslessCompared < Math.Max(5, profile.losslessValidationFrames)) {
+                if (compare) {
                     var reference = readFrame(profile.imagePath) as double[];
                     if (!NativeRaster.ExactlyEqual(reconstructed, reference))
                         throw new InvalidOperationException("Reconstruction differs from DoubleData; full-array comparison failed");
@@ -345,13 +377,18 @@ namespace BeamicPro.Bridge
                 }
                 referenceCheckMs = NativeRaster.Ms(Stopwatch.GetTimestamp() - checkedAt);
                 owned = true;
+                if (normalizedIntegerTransport) {
+                    readNormalizationDivisor = divisor;
+                    lease = rented; rented = null;
+                    return raw;
+                }
                 return reconstructed;
             } catch (Exception error) {
                 losslessDisabled = true;
                 losslessFailure = error.GetBaseException().Message;
                 // Never turn an optimization failure into missing or lower-precision data.
                 return readFrame(profile.imagePath) as Array;
-            }
+            } finally { rented?.Dispose(); }
         }
 
         private void FrameReady()
@@ -359,6 +396,7 @@ namespace BeamicPro.Bridge
             long eventId = Interlocked.Increment(ref frameEventCount);
             if (stopped || paused || !gate.TryEnter()) { Interlocked.Increment(ref gateSkipped); return; }
             long started = Stopwatch.GetTimestamp();
+            RasterLease lease = null;
             try {
                 long due = Interlocked.Read(ref nextAcceptTicks);
                 if (started < due) { Interlocked.Increment(ref rateSkipped); return; }
@@ -371,18 +409,21 @@ namespace BeamicPro.Bridge
                 // Read all frame fields from one captured object, before returning to the vendor.
                 object frame = PathValue(profile.framePath);
                 long frameObtained = Stopwatch.GetTimestamp();
+                var scope = sdk.Optimized ? new VendorAccess.ReadScope(sdk, app) : null;
+                if (scope != null) scope.Seed(profile.framePath, frame);
+                Func<string, object> readRoot = scope != null ? scope.Value : (Func<string, object>)PathValue;
                 var values = new Dictionary<string, object>();
                 Func<string, object> readFrame = path => {
-                    if (!values.TryGetValue(path, out var value)) values[path] = value = FrameValue(frame, path);
+                    if (!values.TryGetValue(path, out var value)) values[path] = value = scope != null ? scope.Value(path) : FrameValue(frame, path);
                     return value;
                 };
                 int width = Convert.ToInt32(readFrame(profile.widthPath));
                 int height = Convert.ToInt32(readFrame(profile.heightPath));
                 long dimensionsObtained = Stopwatch.GetTimestamp();
-                string source = Convert.ToString(PathValue("DataSource.DataSource"), CultureInfo.InvariantCulture);
+                string source = Convert.ToString(readRoot("DataSource.DataSource"), CultureInfo.InvariantCulture);
                 if (formats != null && !formats.AcceptDimensions(width, height)) return;
                 bool alreadyOwned;
-                Array vendorPixels = ReadPixels(frame, readFrame, width, height, source, out alreadyOwned);
+                Array vendorPixels = ReadPixels(frame, readFrame, width, height, source, out alreadyOwned, out lease);
                 long copyStarted = Stopwatch.GetTimestamp();
                 Array owned = alreadyOwned ? vendorPixels : NativeRaster.Own(vendorPixels, width, height);
                 double copyMs = NativeRaster.Ms(Stopwatch.GetTimestamp() - copyStarted);
@@ -390,7 +431,7 @@ namespace BeamicPro.Bridge
                 try { marker = VendorAccess.Token(readFrame(profile.idPath)); } catch { }
                 if (marker != null && marker == lastVendorId) Interlocked.Increment(ref duplicateFrames);
                 lastVendorId = marker; // Diagnostic only. Identical pixels/keys do not suppress events.
-                string status = Convert.ToString(PathValue("DataSource.Status"), CultureInfo.InvariantCulture);
+                string status = Convert.ToString(readRoot("DataSource.Status"), CultureInfo.InvariantCulture);
                 bool complete = true;
                 var coordinates = new List<string> { "source=" + source, "image=" + profile.imagePath, "width=" + width, "height=" + height,
                     "binning=" + (formats?.Factor ?? 1) };
@@ -405,7 +446,7 @@ namespace BeamicPro.Bridge
                         if (Finite(value) && value > 0) exposure = value;
                     } catch { }
                 }
-                bool verified = Verified;
+                bool verified = IsVerified(readRoot);
                 double? previewCeiling = null;
                 int? originalBits = null;
                 try {
@@ -414,7 +455,7 @@ namespace BeamicPro.Bridge
                         Convert.ToBoolean(readFrame(profile.framePath + ".IsBaselineCalibrated")),
                         Convert.ToBoolean(readFrame(profile.framePath + ".IsFrameCalibrated")),
                         Number(readFrame(profile.framePath + ".BaseLineOffset")),
-                        Convert.ToInt32(PathValue("Processor.Summing")));
+                        Convert.ToInt32(readRoot("Processor.Summing")));
                 } catch { } // Unknown scale stops preview auto-exposure, not numeric preview.
                 bool quantitative = verified && complete && String.Equals(status, "RUNNING", StringComparison.OrdinalIgnoreCase)
                     && exposure.HasValue && profile.frameExposureVerified && profile.saturationVerified
@@ -426,6 +467,7 @@ namespace BeamicPro.Bridge
                     Generation = generation, CopyMs = copyMs, CallbackMs = callbackMs, Marker = marker,
                     Source = source, Status = status, Coordinate = String.Join("|", coordinates),
                     Quantitative = quantitative, ExposureUs = exposure, ExposureEpoch = epoch,
+                    NormalizationDivisor = readNormalizationDivisor,
                     Metadata = new Dictionary<string, object> {
                         ["assembly_version"] = verifiedVersion, ["processing"] = profile.processingDescription,
                         ["vendor_frame_id"] = marker, ["event_id"] = eventId, ["snapshot_id"] = identity,
@@ -437,10 +479,17 @@ namespace BeamicPro.Bridge
                         ["sdk_dimensions_ms"] = NativeRaster.Ms(dimensionsObtained - frameObtained),
                         ["sdk_array_ms"] = NativeRaster.Ms(copyStarted - dimensionsObtained),
                         ["sdk_metadata_ms"] = callbackMs - NativeRaster.Ms(copyStarted - started) - copyMs,
-                        ["raster_path"] = alreadyOwned ? "public_FrameData_exact_double_reconstruction" : "DoubleData",
+                        ["raster_path"] = alreadyOwned ? (readNormalizationDivisor.HasValue
+                            ? "public_FrameData_exact_normalized_int32_wire" : "public_FrameData_exact_double_reconstruction") : "DoubleData",
                         ["lossless_full_frame_comparisons"] = losslessCompared,
                         ["lossless_fallback_reason"] = losslessFailure,
                         ["raw_get_copy_ms"] = rawGetMs, ["reconstruct_ms"] = reconstructMs,
+                        ["raw_getter_ms"] = rawGetterMs, ["raw_owned_copy_ms"] = rawOwnedCopyMs,
+                        ["sdk_access_mode"] = sdk.Optimized ? "cached_bindings_v1" : "legacy_reflection",
+                        ["sdk_scope_property_reads"] = scope != null ? (object)scope.PropertyReads : null,
+                        ["sdk_scope_cache_hits"] = scope != null ? (object)scope.CacheHits : null,
+                        ["owned_raster_buffer_reuse"] = lease != null,
+                        ["owned_raster_buffers"] = rasterBuffers.Report(),
                         ["scalar_check_ms"] = scalarCheckMs, ["reference_check_ms"] = referenceCheckMs,
                         ["callback_started_utc"] = DateTime.UtcNow.AddMilliseconds(-callbackMs).ToString("o"),
                         ["callback_started_unix_ms"] = (DateTime.UtcNow.AddMilliseconds(-callbackMs) - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds,
@@ -457,13 +506,14 @@ namespace BeamicPro.Bridge
                     }
                 };
                 if (generation != Interlocked.Read(ref controlGeneration) || stopped || paused) return;
+                snapshot.Lease = lease; lease = null;
                 mailbox.Put(snapshot);
                 newFrame.Set();
             } catch (Exception error) {
                 Interlocked.Increment(ref snapshotErrors);
                 Interlocked.Exchange(ref pendingError, error.GetBaseException().Message);
                 newFrame.Set(); // Only the worker reports errors; never write pipes from a callback.
-            } finally { gate.Leave(); }
+            } finally { lease?.Dispose(); gate.Leave(); }
         }
 
         private void ReadFrames()
@@ -473,10 +523,11 @@ namespace BeamicPro.Bridge
                 string error = Interlocked.Exchange(ref pendingError, null);
                 if (error != null) Emit(new { type = "error", message = error, fatal = false });
                 NativeSnapshot snapshot = mailbox.Take();
-                if (snapshot == null || snapshot.Generation != Interlocked.Read(ref controlGeneration) || paused) continue;
+                if (snapshot == null) continue;
                 try {
+                    if (snapshot.Generation != Interlocked.Read(ref controlGeneration) || paused) continue;
                     long started = Stopwatch.GetTimestamp();
-                    double[] range = NativeRaster.Range(snapshot.Pixels);
+                    double[] range = NativeRaster.Range(snapshot.Pixels, snapshot.NormalizationDivisor);
                     long rangeFinished = Stopwatch.GetTimestamp();
                     int bytes = Buffer.ByteLength(snapshot.Pixels);
                     if (map == null || bytes > capacity) Allocate(bytes);
@@ -510,6 +561,10 @@ namespace BeamicPro.Bridge
                             ["metadata"] = snapshot.Metadata
                         }
                     };
+                    if (snapshot.NormalizationDivisor.HasValue) {
+                        descriptor["wire_encoding"] = "fixed_point_int32_v1";
+                        descriptor["normalization_divisor"] = snapshot.NormalizationDivisor.Value;
+                    }
                     Dictionary<string, object> changedCapabilities = null;
                     lock (reportLock) {
                         bool changed = !numericReported || !Equals(capabilities["preview_only"], !snapshot.Quantitative)
@@ -540,7 +595,7 @@ namespace BeamicPro.Bridge
                     Emit(new { type = "frame", descriptor });
                 } catch (Exception failure) {
                     Emit(new { type = "error", message = failure.GetBaseException().Message, fatal = false });
-                }
+                } finally { snapshot.ReleasePixels(); }
             }
         }
 
@@ -602,6 +657,22 @@ namespace BeamicPro.Bridge
             if (method == "shutdown") { stopped = true; newFrame.Set(); return new { stopped = true }; }
             lock (sdkLock)
             {
+                if (method == "set_sdk_access") {
+                    string mode = Convert.ToString(command["mode"]);
+                    if (mode != "legacy_reflection" && mode != "cached_bindings_v1")
+                        throw new ArgumentException("Unsupported SDK access mode");
+                    sdk.Optimized = mode == "cached_bindings_v1";
+                    losslessCompared = 0; losslessContext = null;
+                    return new { mode, metrology_changed = false, full_array_reads_unchanged = true };
+                }
+                if (method == "set_transport") {
+                    string encoding = Convert.ToString(command["encoding"]);
+                    if (encoding != "identity" && encoding != "fixed_point_int32_v1")
+                        throw new ArgumentException("Unsupported lossless wire encoding");
+                    normalizedIntegerTransport = encoding == "fixed_point_int32_v1";
+                    losslessCompared = 0; losslessContext = null;
+                    return new { encoding, precision = "exact_float64_after_decode", metrology_changed = false };
+                }
                 if (method == "set_format") {
                     if (formats == null) throw new InvalidOperationException("Camera formats are unavailable");
                     object state = formats.Apply(Convert.ToString(command["format"]));
@@ -789,6 +860,7 @@ namespace BeamicPro.Bridge
             lock (sdkLock)
             {
                 if (app != null) {
+                    if (!discoveryOnly) {
                     try { Invoke(PathValue("DataSource"), "Stop"); } catch { }
                     try {
                         object formatRestore = null;
@@ -809,6 +881,7 @@ namespace BeamicPro.Bridge
                             source = SafeValue("DataSource.DataSource"), auto_x = autoAfter, exposure_native = exposureAfter,
                             manual_exposure_restored = manualRestored, format_restored = formatRestored } });
                     } catch (Exception error) { Console.Error.WriteLine("Restore settings: " + error.GetBaseException().Message); }
+                    }
                     // This bridge owns the named BeamMic instance it created.
                     try { Invoke(PathValue("Instance"), "Shutdown"); } catch { }
                     if (app is IDisposable disposable) disposable.Dispose();
@@ -837,7 +910,9 @@ namespace BeamicPro.Bridge
                 int index = Array.IndexOf(args, "--profile");
                 if (index >= 0) profile = json.Deserialize<DeviceProfile>(File.ReadAllText(args[index + 1]));
                 bridge = new Bridge(profile, protocol);
-                bridge.Start();
+                bool listSources = Array.IndexOf(args, "--list-sources") >= 0;
+                bridge.Start(listSources);
+                if (listSources) return 0;
                 string line;
                 while ((line = Console.ReadLine()) != null)
                 {

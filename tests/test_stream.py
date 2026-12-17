@@ -1,5 +1,24 @@
 from beamic_pro.stream import AdaptiveRate
 from beamic_pro.stream import RateMeter
+from beamic_pro.stream import Latest
+
+
+def test_mailbox_coalesces_wakeups_and_retains_latest_during_processing():
+    notifications = []
+    mailbox = Latest(lambda: notifications.append(True))
+    for identity in range(100):
+        mailbox.put(identity)
+    assert len(notifications) == 1
+    mailbox.acknowledge_notification()
+    assert mailbox.take() == 99
+    for identity in range(100, 200):
+        mailbox.put(identity)
+    assert len(notifications) == 2
+    mailbox.clear()
+    mailbox.acknowledge_notification()
+    mailbox.set_notify(None)
+    mailbox.put(200)
+    assert mailbox.take() == 200 and len(notifications) == 2
 
 
 def test_sustained_underperformance_lowers_rate_without_increasing_backlog():

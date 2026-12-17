@@ -23,6 +23,41 @@ def geometry(near, far, tolerance=0):
         raise ValueError("近远间距须大于两倍位置公差，且大于1 mm")
 
 
+def ratio_target(ratio, y1, y2, sigma1, sigma2, pitch_um,
+                 height_tolerance_mm=.01, ratio_pct=2, scale_pct=2, draws=10000):
+    """Ratio-only target; does not invent a propagation distance or angle."""
+    values = [ratio, y1, y2, sigma1, sigma2, pitch_um, height_tolerance_mm, ratio_pct, scale_pct]
+    if (not np.isfinite(values).all() or ratio <= 1 or pitch_um <= 0
+            or min(sigma1, sigma2, height_tolerance_mm, ratio_pct, scale_pct) < 0
+            or max(ratio_pct, scale_pct) > 20 or ratio*(1-ratio_pct/100) <= 1):
+        raise ValueError("远距/近距须大于1，且整个比值公差范围须大于1；检查像元和误差预算")
+    rng = np.random.default_rng(531)
+    r = rng.uniform(ratio*(1-ratio_pct/100), ratio*(1+ratio_pct/100), draws)
+    scale = pitch_um/1000*(1+rng.uniform(-scale_pct/100, scale_pct/100, draws))
+    h = np.array([y1, y2])+rng.normal(0, [sigma1, sigma2], (draws, 2))
+    h += rng.uniform(-height_tolerance_mm, height_tolerance_mm, (draws, 2))/scale[:, None]
+    target = (r*h[:, 0]-h[:, 1])/(r-1)
+    return {"y_px": float((ratio*y1-y2)/(ratio-1)),
+            "interval_px": np.quantile(target, [.025, .975]).tolist()}
+
+
+def verify_height_difference(y1, y2, sigma1, sigma2, pitch_um, limit_mm=.05,
+                             height_tolerance_mm=.01, scale_pct=2, draws=10000):
+    """Equal-height acceptance without an absolute distance or a tilt claim."""
+    if (not np.isfinite([y1, y2, sigma1, sigma2, pitch_um, limit_mm, height_tolerance_mm, scale_pct]).all()
+            or min(pitch_um, limit_mm) <= 0 or min(sigma1, sigma2, height_tolerance_mm, scale_pct) < 0
+            or scale_pct > 20):
+        raise ValueError("等高验收参数无效")
+    rng = np.random.default_rng(543)
+    scales = pitch_um/1000*(1+rng.uniform(-scale_pct/100, scale_pct/100, draws))
+    difference = (y2-y1+rng.normal(0, np.hypot(sigma1, sigma2), draws))*scales
+    difference += np.diff(rng.uniform(-height_tolerance_mm, height_tolerance_mm, (draws, 2)), axis=1)[:, 0]
+    upper = float(np.quantile(np.abs(difference), .95))
+    return {"passed": upper <= limit_mm, "difference_mm": float((y2-y1)*pitch_um/1000),
+            "absolute_difference_95_mm": upper, "limit_mm": limit_mm,
+            "difference_interval_mm": np.quantile(difference, [.025, .975]).tolist()}
+
+
 def height_target(
     near,
     far,

@@ -7,6 +7,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class CameraSettings:
     measurement_full_frame: bool = False
+    hotplug_enabled: bool = True
 
     def format_for_mode(self, measurement: bool) -> str:
         return "full" if measurement and self.measurement_full_frame else "binning"
@@ -14,10 +15,12 @@ class CameraSettings:
     @classmethod
     def load(cls, path: Path):
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))["measurement_full_frame"]
-            if type(value) is not bool:
+            values = json.loads(path.read_text(encoding="utf-8"))
+            value = values["measurement_full_frame"]
+            hotplug = values.get('hotplug_enabled', True)
+            if type(value) is not bool or type(hotplug) is not bool:
                 raise ValueError("Invalid camera setting")
-            return cls(value)
+            return cls(value, hotplug)
         except (OSError, ValueError, TypeError, KeyError):
             return cls()
 

@@ -38,7 +38,13 @@ namespace BeamicPro.Bridge
         public bool Quantitative;
         public double? ExposureUs;
         public long ExposureEpoch;
+        public int? NormalizationDivisor;
         public Dictionary<string, object> Metadata;
+        public RasterLease Lease;
+        public void ReleasePixels() {
+            Interlocked.Exchange(ref Lease, null)?.Dispose();
+            Pixels = null;
+        }
     }
 
     internal sealed class SnapshotMailbox
@@ -46,10 +52,53 @@ namespace BeamicPro.Bridge
         private NativeSnapshot pending;
         public long Replaced;
         public void Put(NativeSnapshot value) {
-            if (Interlocked.Exchange(ref pending, value) != null) Interlocked.Increment(ref Replaced);
+            var old = Interlocked.Exchange(ref pending, value);
+            if (old != null) { Interlocked.Increment(ref Replaced); old.ReleasePixels(); }
         }
         public NativeSnapshot Take() => Interlocked.Exchange(ref pending, null);
-        public void Clear() { Interlocked.Exchange(ref pending, null); }
+        public void Clear() { Interlocked.Exchange(ref pending, null)?.ReleasePixels(); }
+    }
+
+    internal sealed class RasterLease : IDisposable
+    {
+        private OwnedRasterPool pool;
+        public readonly int[] Pixels;
+        internal RasterLease(OwnedRasterPool pool, int[] pixels) { this.pool = pool; Pixels = pixels; }
+        public void Dispose() { Interlocked.Exchange(ref pool, null)?.Return(Pixels); }
+    }
+
+    // Only callback-owned copies enter this pool. SDK-returned arrays are
+    // never retained/reused, and publishers own their lease until completion.
+    internal sealed class OwnedRasterPool
+    {
+        private readonly object sync = new object();
+        private readonly Stack<int[]> available = new Stack<int[]>();
+        private int length, inUse;
+        private long allocated, reused;
+        public RasterLease Copy(int[] source, int width, int height) {
+            NativeRaster.Validate(source, width, height);
+            int[] target;
+            lock (sync) {
+                if (length != source.Length) { available.Clear(); length = source.Length; }
+                if (available.Count > 0) { target = available.Pop(); reused++; }
+                else { target = new int[length]; allocated++; }
+                inUse++;
+            }
+            var lease = new RasterLease(this, target);
+            try { Buffer.BlockCopy(source, 0, target, 0, Buffer.ByteLength(source)); }
+            catch { lease.Dispose(); throw; }
+            return lease;
+        }
+        internal void Return(int[] pixels) {
+            lock (sync) {
+                inUse--;
+                if (pixels.Length == length && available.Count < 3) available.Push(pixels);
+            }
+        }
+        public object Report() {
+            lock (sync) { return new { allocated, reused, in_use = inUse, retained = available.Count,
+                                      retained_limit = 3, raster_length = length }; }
+        }
     }
 
     internal static class NativeRaster
@@ -80,16 +129,18 @@ namespace BeamicPro.Bridge
                 || baselineOffset != 0 || summing < 0 || summing > 1) return null;
             return Math.Pow(2, bits) - 1;
         }
-        public static double[] Reconstruct(int[] raw, int sampleIndex, double sample, out int divisor) {
+        public static int NormalizationDivisor(int[] raw, int sampleIndex, double sample) {
             if (sampleIndex < 0 || sampleIndex >= raw.Length || raw[sampleIndex] == 0
                 || Double.IsNaN(sample) || Double.IsInfinity(sample) || sample == 0)
                 throw new InvalidOperationException("A nonzero public double sample is required");
-            divisor = 0;
             for (int shift = 0; shift < 32; shift++) {
                 int candidate = 1 << shift;
-                if ((double)raw[sampleIndex] / candidate == sample) { divisor = candidate; break; }
+                if ((double)raw[sampleIndex] / candidate == sample) return candidate;
             }
-            if (divisor == 0) throw new InvalidOperationException("Frame normalization is not an exact supported power of two");
+            throw new InvalidOperationException("Frame normalization is not an exact supported power of two");
+        }
+        public static double[] Reconstruct(int[] raw, int sampleIndex, double sample, out int divisor) {
+            divisor = NormalizationDivisor(raw, sampleIndex, sample);
             var result = new double[raw.Length];
             for (int i = 0; i < raw.Length; i++) result[i] = (double)raw[i] / divisor;
             return result;
@@ -100,12 +151,15 @@ namespace BeamicPro.Bridge
                 if (BitConverter.DoubleToInt64Bits(first[i]) != BitConverter.DoubleToInt64Bits(second[i])) return false;
             return true;
         }
-        public static Array Own(Array source, int width, int height) {
+        public static void Validate(Array source, int width, int height) {
             if (source == null || width <= 0 || height <= 0 || (long)width * height > 50000000
                 || source.Length != (long)width * height || source.Rank < 1 || source.Rank > 2
                 || (source.Rank == 2 && (source.GetLength(0) != height || source.GetLength(1) != width)))
                 throw new InvalidOperationException("Invalid Height x Width raster; layout needs verification");
             Dtype(source.GetType().GetElementType()); // Reject nonnumeric/object arrays before copying.
+        }
+        public static Array Own(Array source, int width, int height) {
+            Validate(source, width, height);
             return (Array)source.Clone();
         }
         public static string Dtype(Type type) {
@@ -121,9 +175,22 @@ namespace BeamicPro.Bridge
             if (type == typeof(ulong)) return "<u8";
             throw new InvalidOperationException("Unsupported numeric element type: " + type.FullName);
         }
-        public static double[] Range(Array array) {
+        public static double[] Range(Array array, int? normalizationDivisor = null) {
             double minimum = Double.PositiveInfinity, maximum = Double.NegativeInfinity;
-            if (array is double[] doubles) {
+            if (array is int[] integers) {
+                // Avoid boxing every pixel on the compact transport path.
+                int low = Int32.MaxValue, high = Int32.MinValue;
+                for (int i = 0; i < integers.Length; i++) {
+                    int value = integers[i];
+                    if (value < low) low = value;
+                    if (value > high) high = value;
+                }
+                int divisor = normalizationDivisor ?? 1;
+                if (divisor == 0) throw new InvalidOperationException("Zero normalization divisor");
+                double first = (double)low / divisor, last = (double)high / divisor;
+                minimum = Math.Min(first, last); maximum = Math.Max(first, last);
+            } else if (array is double[] doubles) {
+                if (normalizationDivisor.HasValue) throw new InvalidOperationException("Normalization requires an int32 raster");
                 for (int i = 0; i < doubles.Length; i++) {
                     double value = doubles[i];
                     if (Double.IsNaN(value) || Double.IsInfinity(value)) throw new InvalidOperationException("Nonfinite pixels");
